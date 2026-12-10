@@ -1,6 +1,8 @@
 import { CtxApi } from "../api/client";
 import { OAUTH } from "../api/routes";
-import { loadInsertPreview, postPrefill, sendApprovedPost } from "./actions";
+import { flushPostJobs, loadInsertPreview, postPrefill, sendApprovedPost } from "./actions";
+import { postSurface } from "../posts/job";
+import { PostStore } from "../posts/store";
 import { messageExternalId } from "../domain/external-id";
 import { formatClock } from "../domain/format";
 import { flushWhenOnline, RawStore } from "../raw/client";
@@ -115,6 +117,10 @@ async function handle(message: Record<string, unknown>, sender: chrome.runtime.M
       return previewPost(message);
     case "confirm-post":
       return confirmPost(message);
+    case "cancel-post":
+      return cancelPost(String(message.key ?? ""));
+    case "retry-post":
+      return retryPost(String(message.key ?? ""));
     default:
       return { ok: false, error: "failed" };
   }
@@ -147,6 +153,13 @@ async function getPopup(url: string): Promise<Record<string, unknown>> {
     previewText = preview.draft?.text ?? "";
     if (preview.state === "unreachable" && kind === "default") kind = "unreachable";
   }
+  const waitingPosts = (await posts().waiting()).map((job) => ({
+    key: job.key,
+    preview: job.summary.slice(0, 60),
+    site: job.site,
+    at: job.enqueuedAt,
+    room: job.thread,
+  }));
   return {
     kind,
     room: settings.thread,
@@ -156,6 +169,8 @@ async function getPopup(url: string): Promise<Record<string, unknown>> {
     updatedLabel: settings.lastUpdatedAt ? formatClock(new Date(settings.lastUpdatedAt)) : "",
     lastConnectedLabel: settings.lastConnectedAt ? formatClock(new Date(settings.lastConnectedAt)) : "",
     previewText,
+    waitingCount: waitingPosts.length,
+    waitingPosts,
   };
 }
 
@@ -226,15 +241,19 @@ async function previewPost(message: Record<string, unknown>): Promise<Record<str
     generation: 0,
   });
   const posted = await readPosted();
-  const already = generation === 0 ? posted[baseId] ?? null : null;
+  const job = await posts().get(externalId);
+  const surface = postSurface({ ingested: Boolean(generation === 0 && posted[baseId]), job });
   return {
     ok: true,
-    state: "preview",
+    state: surface === "already" ? "preview" : surface,
     prefill: postPrefill(String(message.role ?? "assistant"), String(message.text ?? "")),
     externalId,
     agent: settings.agent,
     room: settings.thread,
-    already: already ? { at: already.at } : null,
+    already: surface === "already" && posted[baseId] ? { at: posted[baseId].at } : null,
+    queuedAt: job?.enqueuedAt ?? null,
+    failReason: job?.failReason ?? "",
+    summary: job?.summary ?? "",
   };
 }
 
@@ -247,11 +266,24 @@ async function confirmPost(message: Record<string, unknown>): Promise<Record<str
   try {
     const result = await sendApprovedPost(
       settings,
-      { raw, approved: String(message.approved ?? ""), role, extId, externalId },
-      { api: api(settings), raw: rawStore(settings) },
+      {
+        raw,
+        approved: String(message.approved ?? ""),
+        role,
+        extId,
+        externalId,
+        site: String(message.site ?? ""),
+        path: String(message.path ?? ""),
+        index: Number(message.index ?? 0),
+        generation: Number(message.generation ?? 0),
+      },
+      { api: api(settings), raw: rawStore(settings), posts: posts() },
     );
-    await rememberPost(message, raw, externalId);
-    return { ok: true, duplicate: result.duplicate, queued: result.queued };
+    if (result.kind === "posted") {
+      await rememberPost(message, raw, externalId);
+      return { kind: "posted", ok: true, duplicate: result.duplicate };
+    }
+    return { kind: result.kind, ok: false, reason: result.kind === "failed" ? result.reason : "" };
   } catch (error) {
     return { ok: false, error: publicError(error) };
   }
@@ -267,6 +299,16 @@ async function pageStatus(site: SiteId): Promise<Record<string, unknown>> {
     autoSave: settings.autoSave,
     cap: settings.cap,
     selectors: applySelectorOverrides(BASE_SELECTORS[site], overrides[site]),
+    posts: (await posts().list()).filter((job) => job.site === site).map((job) => ({
+      index: job.index,
+      path: job.path,
+      status: job.status,
+      externalId: job.externalId,
+      queuedAt: job.enqueuedAt,
+      room: job.thread,
+      failReason: job.failReason,
+      summary: job.summary,
+    })),
   };
 }
 
@@ -350,7 +392,7 @@ async function saveConnection(url: string, token: string, room: string): Promise
   await save(settings);
   online = true;
   await setBadge(false, true);
-  await flushWhenOnline(true, () => rawStore(settings).flush());
+  await flushWhenOnline(true, () => flushAll(settings));
   return {
     state: result.state,
     agent: result.agent,
@@ -381,7 +423,7 @@ async function refreshConnection(): Promise<Settings> {
     settings.lastConnectedAt = probe.checkedAt;
     await save(settings);
     await setBadge(false, true);
-    await flushWhenOnline(true, () => rawStore(settings).flush());
+    await flushWhenOnline(true, () => flushAll(settings));
   } else {
     online = false;
     await setBadge(false, false);
@@ -460,6 +502,47 @@ function api(settings: Settings): CtxApi {
   return new CtxApi({ base: settings.serverUrl, token: settings.credential });
 }
 
+function posts(): PostStore {
+  return new PostStore();
+}
+
+async function flushAll(settings: Settings): Promise<void> {
+  await rawStore(settings).flush();
+  const report = await flushPostJobs(settings, { api: api(settings), raw: rawStore(settings), posts: posts() });
+  for (const job of report.sent) {
+    await rememberPost(
+      { site: job.site, path: job.path, index: job.index, generation: 0 },
+      job.raw,
+      job.externalId,
+      job.enqueuedAt,
+    );
+  }
+  await tellAll({ type: "posts-flushed", sent: report.sent.map((job) => ({ index: job.index, path: job.path, site: job.site, at: Date.now(), room: job.thread })), expired: report.expired.map((job) => ({ index: job.index, path: job.path, site: job.site })), failed: report.failed ? { index: report.failed.index, path: report.failed.path, site: report.failed.site, reason: report.failed.failReason, room: report.failed.thread } : null });
+}
+
+async function cancelPost(key: string): Promise<{ ok: boolean }> {
+  await posts().remove(key);
+  return { ok: true };
+}
+
+async function retryPost(key: string): Promise<Record<string, unknown>> {
+  const store = posts();
+  const job = await store.get(key);
+  if (!job) return { kind: "queued", ok: false };
+  job.status = "waiting";
+  job.failReason = "";
+  await store.put(job);
+  const settings = await load();
+  const report = await flushPostJobs(settings, { api: api(settings), raw: rawStore(settings), posts: store });
+  if (report.sent.some((item) => item.key === key)) {
+    const sent = report.sent.find((item) => item.key === key)!;
+    await rememberPost({ site: sent.site, path: sent.path, index: sent.index, generation: 0 }, sent.raw, sent.externalId);
+    return { kind: "posted", ok: true };
+  }
+  if (report.failed?.key === key) return { kind: "failed", ok: false, reason: report.failed.failReason };
+  return { kind: "queued", ok: false };
+}
+
 function rawStore(settings: Settings): RawStore {
   return new RawStore({
     base: settings.serverUrl,
@@ -468,7 +551,7 @@ function rawStore(settings: Settings): RawStore {
   });
 }
 
-async function rememberPost(message: Record<string, unknown>, raw: string, externalId: string): Promise<void> {
+async function rememberPost(message: Record<string, unknown>, raw: string, externalId: string, at = Date.now()): Promise<void> {
   const baseId = await messageExternalId({
     site: String(message.site ?? ""),
     path: String(message.path ?? ""),
@@ -477,7 +560,7 @@ async function rememberPost(message: Record<string, unknown>, raw: string, exter
     generation: 0,
   });
   const posted = await readPosted();
-  posted[baseId] = { at: Date.now(), externalId, generation: Number(message.generation ?? 0) };
+  posted[baseId] = { at, externalId, generation: Number(message.generation ?? 0) };
   await chrome.storage.local.set({ [POSTED_KEY]: prunePosted(posted, Date.now()) });
 }
 
@@ -534,6 +617,11 @@ function ensureAlarm(): void {
   void chrome.alarms.create(ALARM, { periodInMinutes: 1 });
 }
 
+async function tellAll(message: unknown): Promise<void> {
+  const tabs = await chrome.tabs.query({});
+  await Promise.all(tabs.map((tab) => (tab.id == null ? null : chrome.tabs.sendMessage(tab.id, message).catch(() => undefined))));
+}
+
 async function tellActive(message: unknown): Promise<void> {
   const tab = (await chrome.tabs.query({ active: true, currentWindow: true }))[0];
   if (tab?.id != null) await chrome.tabs.sendMessage(tab.id, message).catch(() => undefined);
@@ -547,12 +635,14 @@ function siteFromHost(host: string): SiteId | null {
 }
 
 function deleteQueue(): Promise<void> {
-  return new Promise((resolve) => {
-    const req = indexedDB.deleteDatabase("ctxlayer-raw");
-    req.onsuccess = () => resolve();
-    req.onerror = () => resolve();
-    req.onblocked = () => resolve();
-  });
+  const drop = (name: string) =>
+    new Promise<void>((resolve) => {
+      const req = indexedDB.deleteDatabase(name);
+      req.onsuccess = () => resolve();
+      req.onerror = () => resolve();
+      req.onblocked = () => resolve();
+    });
+  return Promise.all([drop("ctxlayer-raw"), drop("ctxlayer-posts")]).then(() => undefined);
 }
 
 function base64url(bytes: Uint8Array): string {

@@ -1,3 +1,5 @@
+import { reviewPreview, waitingPopupLine, POST_COPY } from "../domain/post-copy";
+import { formatClock } from "../domain/format";
 import { OTHER_ROOM, OTHER_ROOM_VALUE } from "../domain/rooms";
 import { checkIcon, markIcon } from "./icons";
 
@@ -20,6 +22,8 @@ export interface PopupModel {
   host: string;
   updatedLabel: string;
   lastConnectedLabel: string;
+  waitingCount?: number;
+  waitingPosts?: { key: string; preview: string; site: string; at: number }[];
 }
 
 const COPY = {
@@ -99,6 +103,7 @@ function bodyNodes(doc: Document, model: PopupModel): Node[] {
     return [banner(doc, "err", "alert", COPY.signedOutTitle, COPY.signedOutBody)];
   }
   const nodes: Node[] = [];
+  if ((model.waitingCount ?? 0) > 0) nodes.push(waitingRow(doc, model));
   if (model.kind === "unreachable") {
     const last = model.lastConnectedLabel ? ` Last connected ${model.lastConnectedLabel}.` : "";
     nodes.push(banner(doc, "err", "alert", COPY.unreachableTitle, `Your chat and prompt are untouched.${last}`));
@@ -112,6 +117,25 @@ function bodyNodes(doc: Document, model: PopupModel): Node[] {
   if (model.kind === "dom") nodes.push(banner(doc, "warn", "alert", COPY.promptTitle, COPY.promptBody));
   if (model.kind === "success") nodes.push(banner(doc, "ok", "status", COPY.insertedTitle, COPY.insertedBody));
   return nodes;
+}
+
+function waitingRow(doc: Document, model: PopupModel): HTMLElement {
+  const wrap = el(doc, "div");
+  const row = el(doc, "div", { class: "waiting-row", id: "waiting-row" });
+  row.append(el(doc, "span", { class: "dot warn" }), doc.createTextNode(` ${waitingPopupLine(model.waitingCount ?? 0)} `));
+  row.append(el(doc, "button", { class: "link sm", id: "review-posts", type: "button" }, POST_COPY.review));
+  wrap.append(row);
+  const list = el(doc, "ul", { class: "waiting-list", id: "waiting-list", hidden: "hidden" });
+  for (const post of model.waitingPosts ?? []) {
+    const item = el(doc, "li");
+    item.append(
+      el(doc, "span", {}, `${reviewPreview(post.preview)} · ${post.site} · ${formatClock(new Date(post.at))}`),
+      el(doc, "button", { class: "link sm", type: "button", "data-cancel-post": post.key }, POST_COPY.cancelPost),
+    );
+    list.append(item);
+  }
+  wrap.append(list);
+  return wrap;
 }
 
 function roomRow(doc: Document, model: PopupModel): HTMLElement {

@@ -1,9 +1,13 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { CtxApi } from "../src/api/client";
+import { flushPostJobs, sendApprovedPost } from "../src/background/actions";
 import { probeServer } from "../src/domain/connection";
+import { postSurface } from "../src/posts/job";
+import { PostStore } from "../src/posts/store";
 import { RawStore } from "../src/raw/client";
 import { RawQueue } from "../src/raw/queue";
+import { DEFAULT_SETTINGS } from "../src/shared/settings";
 import "fake-indexeddb/auto";
 
 const ref = "/cursor/stores/bot/handoffs/ctxlayer-extension-ui/ctx-local-ref";
@@ -50,6 +54,10 @@ async function act(body: Record<string, unknown>): Promise<void> {
     body: JSON.stringify(body),
   });
   if (!response.ok) throw new Error(`control ${response.status}`);
+}
+
+function ingestCount(body: { bodies?: { path: string }[] }): number {
+  return (body.bodies ?? []).filter((row) => row.path === "/ingest").length;
 }
 
 describe("extension client against real http_server.py and mockctx", () => {
@@ -190,6 +198,37 @@ describe("extension client against real http_server.py and mockctx", () => {
     expect(String(body.body)).not.toContain(raw);
     expect(await api.rooms()).toEqual(["home-room", "studio-chat"]);
     await expect(new CtxApi({ base, token: ghost, sleep: async () => undefined, attempts: 1 }).rooms()).rejects.toThrow("403");
+  });
+
+  it("queues a post while the server is unreachable and ingests it once after flush", async () => {
+    let up = false;
+    const posts = new PostStore(indexedDB, "queued-post");
+    const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (!up) throw new TypeError("down");
+      return fetch(input, init);
+    }) as typeof fetch;
+    const rawStore = new RawStore({ base, token, fetchImpl, queue: new RawQueue(indexedDB, () => Date.now(), "queued-raw") });
+    const api = new CtxApi({ base, token, fetchImpl, sleep: async () => undefined, attempts: 1 });
+    const settings = { ...DEFAULT_SETTINGS, credential: token, serverUrl: base, thread: "queue-room", layerId: "", scope: "" as const };
+    const result = await sendApprovedPost(
+      settings,
+      { raw: "hello raw", approved: "hello summary", role: "user", extId: "qext", externalId: "queue-ext-1" },
+      { api, raw: rawStore, posts },
+    );
+    expect(result.kind).toBe("queued");
+    const waiting = await posts.get("queue-ext-1");
+    expect(postSurface({ ingested: false, job: waiting })).toBe("queued");
+    expect(postSurface({ ingested: true, job: waiting })).toBe("queued");
+    const before = ingestCount(await (await fetch(`${control}/seen`)).json());
+    up = true;
+    const flushed = await flushPostJobs(settings, { api, raw: rawStore, posts });
+    expect(flushed.sent).toHaveLength(1);
+    expect(ingestCount(await (await fetch(`${control}/seen`)).json()) - before).toBe(1);
+    const again = await flushPostJobs(settings, { api, raw: rawStore, posts });
+    expect(again.sent).toHaveLength(0);
+    expect(ingestCount(await (await fetch(`${control}/seen`)).json()) - before).toBe(1);
+    expect(await posts.get("queue-ext-1")).toBeNull();
+    expect(postSurface({ ingested: true, job: null })).toBe("already");
   });
 
   it("reports can't reach on 502 and when the server is gone", async () => {

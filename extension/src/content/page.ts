@@ -4,8 +4,21 @@ import { findComposer, findComposerBox, insertAtCaret, readMessages, undoInsert,
 import { pillStyle, placeComposerPill, popoverPlacement, themeFromBackground, type Box } from "../domain/anchor";
 import { shouldAutoPreview } from "../domain/external-id";
 import type { InsertDraft } from "../domain/format";
+import { POST_COPY, batchPostedToast, postedToast, roomRejected, waitingBody, waitingToast } from "../domain/post-copy";
+import { formatClock } from "../domain/format";
 import { POST_CAP } from "../shared/settings";
 import type { SiteId, SiteSelectors } from "../shared/types";
+
+interface TrackedPost {
+  index: number;
+  path: string;
+  status: "waiting" | "failed" | "expired";
+  externalId: string;
+  queuedAt: number;
+  room: string;
+  failReason: "" | "rejected" | "forbidden";
+  summary: string;
+}
 
 interface PageStatus {
   enabled: boolean;
@@ -13,6 +26,7 @@ interface PageStatus {
   agent: string;
   autoSave: boolean;
   selectors?: SiteSelectors;
+  posts?: TrackedPost[];
 }
 
 const seenAuto = new Set<string>();
@@ -48,6 +62,11 @@ export function startPage(site: SiteId, base: SiteSelectors): void {
     }
     if (message.type === "open-selection" && typeof message.text === "string") {
       void openSelection(site, status, message.text, hosts);
+      sendResponse({ ok: true });
+      return;
+    }
+    if (message.type === "posts-flushed") {
+      applyFlush(site, status, hosts, message);
       sendResponse({ ok: true });
     }
   });
@@ -129,6 +148,9 @@ function mountPost(site: SiteId, status: PageStatus, message: ChatMessage, hosts
     const pill = button(host.shadowRoot!, "pbtn", [upIcon(), "Post to room"], `Post this message to ${status.room || "the room"}`);
     pill.addEventListener("click", () => void openPost(host!.shadowRoot!, site, status, message, 0));
   }
+  const tracked = (status.posts ?? []).find((job) => job.index === message.index && job.path === location.pathname);
+  const pill = host.shadowRoot?.querySelector(".pbtn");
+  if (pill) paintTrackedPill(pill, tracked);
   if (message.actionRow) {
     host.className = "layer";
     if (host.parentElement !== message.actionRow) message.actionRow.append(host);
@@ -243,7 +265,21 @@ async function openPost(root: ShadowRoot, site: SiteId, status: PageStatus, mess
     agent?: string;
     room?: string;
     already?: { at: number } | null;
+    queuedAt?: number | null;
+    failReason?: "" | "rejected" | "forbidden";
   };
+  if (result.state === "queued") {
+    openWaiting(root, result.room || status.room, result.externalId ?? "", result.queuedAt ?? Date.now());
+    return;
+  }
+  if (result.state === "failed") {
+    openFailed(root, result.room || status.room, result.externalId ?? "", result.failReason || "rejected");
+    return;
+  }
+  if (result.state === "expired") {
+    openExpired(root, site, status, message);
+    return;
+  }
   if (result.already && generation === 0) {
     const pop = popover(root, "Already posted", "below");
     const when = new Date(result.already.at).toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" });
@@ -323,7 +359,20 @@ async function openPost(root: ShadowRoot, site: SiteId, status: PageStatus, mess
       approved,
       externalId: result.externalId,
       generation,
-    })) as { ok?: boolean; error?: string };
+    })) as { ok?: boolean; kind?: string; reason?: string };
+    if (sent?.kind === "queued") {
+      paintWaiting(pill);
+      toast(root, waitingToast(result.room || status.room), { icon: "none", action: { label: POST_COPY.cancelPost, onClick: () => void cancelQueued(root, result.externalId ?? "", pill) } });
+      return;
+    }
+    if (sent?.kind === "failed") {
+      paintFailed(pill, false);
+      return;
+    }
+    if (sent?.kind === "expired") {
+      paintFailed(pill, true);
+      return;
+    }
     if (!sent?.ok) {
       const again = popover(root, `Post to ${result.room || status.room}`, "below");
       again.body.append(banner("err", "alert", "Couldn’t post", "Can’t reach ctxlayer. Nothing was sent. Your text is kept."));
@@ -349,7 +398,7 @@ async function openPost(root: ShadowRoot, site: SiteId, status: PageStatus, mess
       pill.classList.add("done");
       pill.replaceChildren(checkIcon(), document.createTextNode(`Posted ${when}`));
     }
-    toast(root, `Posted to ${result.room || status.room}. It can’t be unposted from here.`);
+    toast(root, postedToast(result.room || status.room));
   }
 }
 
@@ -372,9 +421,10 @@ async function openSelection(site: SiteId, status: PageStatus, text: string, hos
   await openPost(host.shadowRoot!, site, status, message, 0);
 }
 
-function restorePill(pill: Element, status: PageStatus): void {
+function restorePill(pill: Element | null, status: PageStatus): void {
+  if (!pill) return;
   pill.removeAttribute("disabled");
-  pill.classList.remove("busy");
+  pill.classList.remove("busy", "warn", "danger", "done");
   pill.replaceChildren(upIcon(), document.createTextNode("Post to room"));
   pill.setAttribute("aria-label", `Post this message to ${status.room || "the room"}`);
 }
@@ -519,12 +569,136 @@ function bold(text: string): HTMLElement {
   return node;
 }
 
-function toast(root: ShadowRoot, text: string, undo?: () => void): void {
+function paintWaiting(pill: Element | null): void {
+  if (!(pill instanceof HTMLElement)) return;
+  pill.removeAttribute("disabled");
+  pill.classList.remove("busy", "done", "danger");
+  pill.classList.add("warn");
+  pill.replaceChildren(document.createTextNode(POST_COPY.waitingPill));
+}
+
+function paintFailed(pill: Element | null, expired: boolean): void {
+  if (!(pill instanceof HTMLElement)) return;
+  pill.removeAttribute("disabled");
+  pill.classList.remove("busy", "done", "warn");
+  pill.classList.add("danger");
+  pill.replaceChildren(document.createTextNode(expired ? POST_COPY.expiredPill : POST_COPY.failedPill));
+}
+
+function paintTrackedPill(pill: Element, tracked: TrackedPost | undefined): void {
+  if (!tracked) return;
+  if (tracked.status === "waiting") paintWaiting(pill);
+  else paintFailed(pill, tracked.status === "expired");
+}
+
+function openWaiting(root: ShadowRoot, room: string, key: string, queuedAt: number): void {
+  const pop = popover(root, POST_COPY.waitingTitle, "below");
+  pop.body.append(hint(waitingBody(room, formatClock(new Date(queuedAt)))));
+  const pill = root.querySelector(".pbtn");
+  pop.footer.append(
+    smallButton(POST_COPY.cancelPost, false, () => {
+      pop.close();
+      void cancelQueued(root, key, pill);
+    }),
+    smallButton(POST_COPY.keepWaiting, true, () => pop.close()),
+  );
+}
+
+function openFailed(root: ShadowRoot, room: string, key: string, reason: "rejected" | "forbidden"): void {
+  const pop = popover(root, POST_COPY.failedPill, "below");
+  pop.body.append(hint(reason === "forbidden" ? roomRejected(room) : POST_COPY.tokenRejected));
+  const pill = root.querySelector(".pbtn");
+  pop.footer.append(
+    smallButton(POST_COPY.cancelPost, false, () => {
+      pop.close();
+      void cancelQueued(root, key, pill);
+    }),
+    smallButton(POST_COPY.tryAgain, true, () => {
+      pop.close();
+      void retryQueued(root, key, pill, room);
+    }),
+  );
+}
+
+function openExpired(root: ShadowRoot, site: SiteId, status: PageStatus, message: ChatMessage): void {
+  const pop = popover(root, POST_COPY.expiredPill, "below");
+  pop.body.append(hint(POST_COPY.expiredBody));
+  pop.footer.append(
+    smallButton(POST_COPY.close, false, () => pop.close()),
+    smallButton(POST_COPY.postAgain, false, () => {
+      pop.close();
+      void openPost(root, site, status, message, 1);
+    }),
+  );
+}
+
+async function cancelQueued(root: ShadowRoot, key: string, pill: Element | null): Promise<void> {
+  await chrome.runtime.sendMessage({ type: "cancel-post", key });
+  restorePill(pill, { room: "" } as PageStatus);
+  toast(root, POST_COPY.canceledToast, { icon: "none" });
+}
+
+async function retryQueued(root: ShadowRoot, key: string, pill: Element | null, room: string): Promise<void> {
+  const sent = (await chrome.runtime.sendMessage({ type: "retry-post", key })) as { kind?: string };
+  if (sent?.kind === "posted") {
+    if (pill instanceof HTMLElement) {
+      pill.classList.remove("warn", "danger", "busy");
+      pill.classList.add("done");
+      const when = new Date().toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" });
+      pill.replaceChildren(checkIcon(), document.createTextNode(`Posted ${when}`));
+    }
+    toast(root, postedToast(room));
+    return;
+  }
+  if (sent?.kind === "queued") paintWaiting(pill);
+  else paintFailed(pill, false);
+}
+
+function applyFlush(site: SiteId, status: PageStatus, hosts: Map<string, HTMLElement>, message: { sent?: { index: number; path: string; site: string; at: number; room: string }[]; expired?: { index: number; path: string; site: string }[]; failed?: { index: number; path: string; site: string } | null }): void {
+  const sent = (message.sent ?? []).filter((item) => item.site === site && item.path === location.pathname);
+  for (const item of sent) {
+    const pill = hosts.get(`m${item.index}`)?.shadowRoot?.querySelector(".pbtn");
+    if (pill instanceof HTMLElement) {
+      pill.classList.remove("warn", "danger", "busy");
+      pill.classList.add("done");
+      const when = new Date(item.at).toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" });
+      pill.replaceChildren(checkIcon(), document.createTextNode(`Posted ${when}`));
+    }
+  }
+  for (const item of message.expired ?? []) {
+    if (item.site !== site || item.path !== location.pathname) continue;
+    paintFailed(hosts.get(`m${item.index}`)?.shadowRoot?.querySelector(".pbtn") ?? null, true);
+  }
+  if (message.failed && message.failed.site === site && message.failed.path === location.pathname) {
+    paintFailed(hosts.get(`m${message.failed.index}`)?.shadowRoot?.querySelector(".pbtn") ?? null, false);
+  }
+  if (sent.length) {
+    const root = hosts.get(`m${sent[0].index}`)?.shadowRoot;
+    if (root) toast(root, batchPostedToast(sent[0].room || status.room, sent.length), { icon: "check" });
+  }
+}
+
+function toast(root: ShadowRoot, text: string, extra?: { icon?: "check" | "none"; action?: { label: string; onClick: () => void }; undo?: () => void } | (() => void)): void {
+  const options = typeof extra === "function" ? { undo: extra } : extra;
   root.querySelector(".toast")?.remove();
   const node = document.createElement("div");
   node.className = "toast";
   node.setAttribute("role", "status");
-  node.append(checkIcon(), document.createTextNode(` ${text} `));
+  if (options?.icon !== "none") node.append(checkIcon());
+  node.append(document.createTextNode(options?.icon === "none" ? text : ` ${text} `));
+  const action = options?.action;
+  const undo = options?.undo;
+  if (action) {
+    const link = document.createElement("button");
+    link.type = "button";
+    link.className = "link";
+    link.textContent = action.label;
+    link.addEventListener("click", () => {
+      action.onClick();
+      node.remove();
+    });
+    node.append(link);
+  }
   if (undo) {
     const link = document.createElement("button");
     link.type = "button";
@@ -537,8 +711,7 @@ function toast(root: ShadowRoot, text: string, undo?: () => void): void {
     node.append(link);
   }
   root.append(node);
-  if (!undo) window.setTimeout(() => node.remove(), 8000);
-  else window.setTimeout(() => node.remove(), 8000);
+  window.setTimeout(() => node.remove(), 8000);
 }
 
 function cornersHitSite(pill: { top: number; left: number; width: number; height: number }, host: HTMLElement): boolean {

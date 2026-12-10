@@ -3,6 +3,7 @@ import { CtxApi } from "../src/api/client";
 import { HttpError } from "../src/shared/errors";
 import { withRetry } from "../src/api/retry";
 import { loadInsertPreview, postPrefill, sendApprovedPost } from "../src/background/actions";
+import { PostStore } from "../src/posts/store";
 import { flushWhenOnline, RawStore } from "../src/raw/client";
 import { RawQueue } from "../src/raw/queue";
 import { DEFAULT_SETTINGS } from "../src/shared/settings";
@@ -62,9 +63,9 @@ describe("ctxlayer client", () => {
     const api = new CtxApi({ base: "http://127.0.0.1:9", token: TOKEN, fetchImpl: fetchMock as typeof fetch, sleep: async () => undefined });
     const saved: string[] = [];
     const rawStore = {
-      save: async (message: { body: string }) => {
+      saveNow: async (message: { body: string }) => {
         saved.push(message.body);
-        return { localId: 7, created: true, queued: false, duplicate: false };
+        return { localId: 7, created: true, queued: false, duplicate: false, layerId: "user:ada", scope: "personal" as const };
       },
       makePointer: async () => ({
         v: 1 as const,
@@ -79,7 +80,7 @@ describe("ctxlayer client", () => {
       }),
     };
     const settings: Settings = { ...DEFAULT_SETTINGS, credential: TOKEN, serverUrl: "http://127.0.0.1:9", thread: "room-1", deviceId: "dev", layerId: "user:ada", scope: "personal" };
-    await sendApprovedPost(settings, { raw, approved, role: "assistant", extId: "e1", externalId: "ext-1" }, { api, raw: rawStore as unknown as Pick<RawStore, "save" | "makePointer"> });
+    await sendApprovedPost(settings, { raw, approved, role: "assistant", extId: "e1", externalId: "ext-1" }, { api, raw: rawStore as unknown as Pick<RawStore, "saveNow" | "makePointer">, posts: new PostStore(indexedDB, "client-posts") });
     expect(saved).toEqual([raw]);
     expect(ingest).not.toContain(tail);
     const payload = JSON.parse(ingest) as Record<string, unknown>;

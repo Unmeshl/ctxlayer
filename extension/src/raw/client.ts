@@ -1,5 +1,6 @@
 import { RAW } from "../api/routes";
 import { layerFromServer } from "../domain/connection";
+import { HttpError } from "../shared/errors";
 import type { LayerScope, RawPointer } from "../shared/types";
 import { RawQueue, type QueuedRaw } from "./queue";
 
@@ -61,17 +62,22 @@ export class RawStore {
     return { ok: Boolean(data && typeof data === "object" && (data as { ok?: boolean }).ok) };
   }
 
+  /** One attempt. Throws HttpError instead of queueing, so a post job can resume the step. */
+  async saveNow(input: SaveInput): Promise<SaveResult> {
+    const saved = await this.postSave(input);
+    return {
+      localId: saved.local_id,
+      created: saved.created,
+      queued: false,
+      duplicate: !saved.created,
+      layerId: saved.layer_id,
+      scope: saved.scope,
+    };
+  }
+
   async save(input: SaveInput): Promise<SaveResult> {
     try {
-      const saved = await this.postSave(input);
-      return {
-        localId: saved.local_id,
-        created: saved.created,
-        queued: false,
-        duplicate: !saved.created,
-        layerId: saved.layer_id,
-        scope: saved.scope,
-      };
+      return await this.saveNow(input);
     } catch {
       const queued = await this.queue.enqueue(input);
       if (!queued.accepted) throw new Error("raw-queue-blocked");
@@ -139,10 +145,11 @@ export class RawStore {
         headers,
         ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
       });
-    } catch {
-      throw new Error("raw-unreachable");
+    } catch (error) {
+      if (error instanceof HttpError) throw error;
+      throw new HttpError(0);
     }
-    if (!response.ok) throw new Error("raw-unreachable");
+    if (!response.ok) throw new HttpError(response.status);
     const text = await response.text();
     if (!text) return {};
     return JSON.parse(text) as unknown;

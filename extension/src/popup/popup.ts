@@ -41,6 +41,15 @@ function paint(payload: PopupPayload): void {
     if (!room) return;
     void chrome.runtime.sendMessage({ type: "set-room", room });
   });
+  document.getElementById("review-posts")?.addEventListener("click", () => {
+    const list = document.getElementById("waiting-list");
+    if (list) list.hidden = !list.hidden;
+  });
+  document.querySelectorAll<HTMLButtonElement>("[data-cancel-post]").forEach((button) => {
+    button.addEventListener("click", () => {
+      void chrome.runtime.sendMessage({ type: "cancel-post", key: button.dataset.cancelPost }).then(() => boot());
+    });
+  });
   document.getElementById("site-switch")?.addEventListener("click", () => void onSite());
   document.getElementById("site-switch")?.addEventListener("keydown", (event) => {
     if (event.key === " ") {

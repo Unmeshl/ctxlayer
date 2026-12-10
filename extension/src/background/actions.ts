@@ -1,6 +1,8 @@
 import { CtxApi } from "../api/client";
 import { formatClock, formatInsert, type InsertDraft } from "../domain/format";
-import type { RawStore, SaveInput, SaveResult } from "../raw/client";
+import { stepPost, type FailReason, type PostJob, type StepOutcome } from "../posts/job";
+import type { PostStore } from "../posts/store";
+import type { RawStore, SaveInput } from "../raw/client";
 import { POST_CAP } from "../shared/settings";
 import type { Settings } from "../shared/types";
 import { HttpError } from "../shared/errors";
@@ -36,33 +38,126 @@ export function postPrefill(role: string, raw: string): string {
   return text.length > POST_CAP ? text.slice(0, POST_CAP) : text;
 }
 
+export type PostResult =
+  | { kind: "posted"; duplicate: boolean }
+  | { kind: "queued" }
+  | { kind: "failed"; reason: FailReason }
+  | { kind: "expired" };
+
 export async function sendApprovedPost(
   settings: Settings,
-  input: { raw: string; approved: string; role: "user" | "assistant"; extId: string; externalId: string },
-  deps: { api: Pick<CtxApi, "ingestSummary">; raw: Pick<RawStore, "save" | "makePointer"> },
-): Promise<{ duplicate: boolean; queued: boolean }> {
+  input: {
+    raw: string;
+    approved: string;
+    role: "user" | "assistant";
+    extId: string;
+    externalId: string;
+    site?: string;
+    path?: string;
+    index?: number;
+    generation?: number;
+  },
+  deps: { api: Pick<CtxApi, "ingestSummary">; raw: Pick<RawStore, "saveNow" | "makePointer">; posts: PostStore; now?: number },
+): Promise<PostResult> {
   if (!settings.credential) throw new Error("missing credential");
   if (!settings.serverUrl) throw new Error("missing-api");
   if (!settings.thread) throw new Error("missing-thread");
   if (!input.approved.trim()) throw new Error("no-turns");
-  const save: SaveInput = {
-    thread: settings.thread,
-    author: input.role,
-    body: input.raw,
-    ext_id: input.extId,
-    scope: settings.scope,
-    layer_id: settings.layerId,
-  };
-  const saved: SaveResult = await deps.raw.save(save);
-  if (saved.queued || saved.localId == null) return { duplicate: false, queued: true };
-  const pointer = await deps.raw.makePointer(settings.thread, saved.layerId || settings.layerId, saved.localId, saved.localId);
-  const result = await deps.api.ingestSummary({
-    thread: settings.thread,
-    summary: input.approved,
+  const now = deps.now ?? Date.now();
+  const existing = await deps.posts.get(input.externalId);
+  const job: PostJob = existing ?? {
+    key: input.externalId,
     externalId: input.externalId,
-    pointer,
-    rawBodies: [input.raw],
-    lineChars: new TrimmedExtractiveSummarizer().lineChars,
-  });
-  return { duplicate: result.duplicate, queued: false };
+    extId: input.extId,
+    thread: settings.thread,
+    role: input.role,
+    raw: input.raw,
+    summary: input.approved,
+    scope: settings.scope,
+    layerId: settings.layerId,
+    site: input.site ?? "",
+    path: input.path ?? "",
+    index: input.index ?? 0,
+    generation: input.generation ?? 0,
+    enqueuedAt: now,
+    phase: "save",
+    localId: null,
+    pointer: null,
+    status: "waiting",
+    failReason: "",
+  };
+  if (job.status === "failed") {
+    job.status = "waiting";
+    job.failReason = "";
+  }
+  await deps.posts.put(job);
+  return outcomeOf(await stepPost(job, postDeps(settings, deps, now)));
+}
+
+export async function flushPostJobs(
+  settings: Settings,
+  deps: { api: Pick<CtxApi, "ingestSummary">; raw: Pick<RawStore, "saveNow" | "makePointer">; posts: PostStore; now?: number },
+): Promise<{ sent: PostJob[]; failed: PostJob | null; expired: PostJob[] }> {
+  const now = deps.now ?? Date.now();
+  const waiting = await deps.posts.waiting();
+  const sent: PostJob[] = [];
+  const expired: PostJob[] = [];
+  let failed: PostJob | null = null;
+  for (const job of waiting) {
+    const outcome = await stepPost(job, postDeps(settings, deps, now));
+    if (outcome.type === "done") sent.push(outcome.job);
+    else if (outcome.type === "expired") expired.push(outcome.job);
+    else if (outcome.type === "failed") {
+      failed = outcome.job;
+      break;
+    } else {
+      break;
+    }
+  }
+  return { sent, failed, expired };
+}
+
+function postDeps(
+  settings: Settings,
+  deps: { api: Pick<CtxApi, "ingestSummary">; raw: Pick<RawStore, "saveNow" | "makePointer">; posts: PostStore },
+  now: number,
+) {
+  const lineChars = new TrimmedExtractiveSummarizer().lineChars;
+  return {
+    now,
+    put: (job: PostJob) => deps.posts.put(job),
+    remove: (key: string) => deps.posts.remove(key),
+    save: async (job: PostJob) => {
+      const save: SaveInput = {
+        thread: job.thread,
+        author: job.role,
+        body: job.raw,
+        ext_id: job.extId,
+        scope: job.scope || settings.scope,
+        layer_id: job.layerId || settings.layerId,
+      };
+      const saved = await deps.raw.saveNow(save);
+      if (saved.localId == null) throw new HttpError(0);
+      return { localId: saved.localId, layerId: saved.layerId || save.layer_id, scope: saved.scope || save.scope };
+    },
+    pointer: (job: PostJob) => deps.raw.makePointer(job.thread, job.layerId, job.localId ?? 0, job.localId ?? 0),
+    ingest: async (job: PostJob) => {
+      if (!job.pointer) throw new HttpError(0);
+      await deps.api.ingestSummary({
+        thread: job.thread,
+        summary: job.summary,
+        externalId: job.externalId,
+        pointer: job.pointer,
+        rawBodies: [job.raw],
+        lineChars,
+      });
+    },
+  };
+}
+
+function outcomeOf(outcome: StepOutcome): PostResult {
+  if (outcome.type === "done") return { kind: "posted", duplicate: false };
+  if (outcome.type === "failed") return { kind: "failed", reason: outcome.job.failReason };
+  if (outcome.type === "expired") return { kind: "expired" };
+  return { kind: "queued" };
 }

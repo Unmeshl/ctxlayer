@@ -1,0 +1,108 @@
+import type { PostJob } from "./job";
+
+const DB_NAME = "ctxlayer-posts";
+const DB_VERSION = 1;
+const JOBS = "jobs";
+
+export class PostStore {
+  private chain: Promise<unknown> = Promise.resolve();
+
+  constructor(
+    private readonly factory: IDBFactory = indexedDB,
+    private readonly dbName: string = DB_NAME,
+  ) {}
+
+  list(): Promise<PostJob[]> {
+    return this.lock(() => this.readAll());
+  }
+
+  get(key: string): Promise<PostJob | null> {
+    return this.lock(async () => (await this.readAll()).find((job) => job.key === key) ?? null);
+  }
+
+  put(job: PostJob): Promise<void> {
+    return this.lock(async () => {
+      const db = await openDb(this.factory, this.dbName);
+      try {
+        await txDone(db, (jobs) => request(jobs.put(job)));
+      } finally {
+        db.close();
+      }
+    });
+  }
+
+  remove(key: string): Promise<void> {
+    return this.lock(async () => {
+      const db = await openDb(this.factory, this.dbName);
+      try {
+        await txDone(db, (jobs) => request(jobs.delete(key)));
+      } finally {
+        db.close();
+      }
+    });
+  }
+
+  waiting(): Promise<PostJob[]> {
+    return this.list().then((jobs) => jobs.filter((job) => job.status === "waiting").sort((a, b) => a.enqueuedAt - b.enqueuedAt));
+  }
+
+  private lock<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.chain.then(fn, fn);
+    this.chain = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
+  private async readAll(): Promise<PostJob[]> {
+    const db = await openDb(this.factory, this.dbName);
+    try {
+      return await txDone(db, (jobs) => request<PostJob[]>(jobs.getAll()));
+    } finally {
+      db.close();
+    }
+  }
+}
+
+function openDb(factory: IDBFactory, name: string): Promise<IDBDatabase> {
+  return new Promise((resolve, reject) => {
+    const req = factory.open(name, DB_VERSION);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains(JOBS)) db.createObjectStore(JOBS, { keyPath: "key" });
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error ?? new Error("posts-open"));
+  });
+}
+
+function request<T>(idb: IDBRequest<T>): Promise<T> {
+  return new Promise((resolve, reject) => {
+    idb.onsuccess = () => resolve(idb.result);
+    idb.onerror = () => reject(idb.error ?? new Error("posts-req"));
+  });
+}
+
+function txDone<T>(db: IDBDatabase, fn: (jobs: IDBObjectStore) => Promise<T>): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction([JOBS], "readwrite");
+    let value: T;
+    let settled = false;
+    let completed = false;
+    const fail = (error: unknown) => reject(error);
+    fn(tx.objectStore(JOBS)).then(
+      (next) => {
+        value = next;
+        settled = true;
+        if (completed) resolve(value);
+      },
+      fail,
+    );
+    tx.oncomplete = () => {
+      completed = true;
+      if (settled) resolve(value);
+    };
+    tx.onerror = () => fail(tx.error ?? new Error("posts-tx"));
+  });
+}
