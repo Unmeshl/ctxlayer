@@ -79,4 +79,9 @@ export interface SiteSelectors {
   messageText: string[];
   /** Message list root. The page watches this for new messages. Unconfirmed on the live site. */
   thread?: string[];
+  /**
+   * Attributes that hold the site's own message id, first match wins.
+   * Checked against the fixtures in extension/test/fixtures. See each adapter.
+   */
+  messageId?: string[];
 }

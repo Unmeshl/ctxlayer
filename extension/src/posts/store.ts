@@ -70,6 +70,14 @@ export async function withQueue<T>(store: PostStore, fn: (state: QueueState) => 
   });
 }
 
+/** The id confirm may log. The live job wins. A canceled record is never this id. */
+export function loggedJobId(state: QueueState, messageKey: string, now = Date.now()): string {
+  const live = liveJob(state, messageKey);
+  if (live) return live.key;
+  const sent = [...state.records].reverse().find((item) => item.until > now && item.outcome === "sent" && (item.messageKey === messageKey || item.key === messageKey));
+  return sent?.key ?? messageKey;
+}
+
 /** What the pill shows for one message: its live job, else a posted record, else the plain Post pill. */
 export function messageSurface(state: QueueState, messageKey: string, now = Date.now()): "queued" | "failed" | "expired" | "posted" | "default" {
   const live = liveJob(state, messageKey);
@@ -195,7 +203,7 @@ export class PostStore {
    * Cancel the message's live job. The record is read inside this lock.
    * A sent job stays sent. There is nothing to cancel when no live job remains.
    */
-  cancel(messageKey: string): Promise<{ kind: "canceled" } | { kind: "already_posted"; at: number | null }> {
+  cancel(messageKey: string): Promise<{ kind: "canceled" } | { kind: "already_posted"; at: number | null } | { kind: "not_found" }> {
     return withQueue(this, async (state) => {
       const now = Date.now();
       const live = liveJob(state, messageKey) ?? state.jobs.find((job) => job.key === messageKey && (job.status === "waiting" || job.status === "failed")) ?? null;
@@ -207,7 +215,7 @@ export class PostStore {
       }
       const sent = state.records.find((item) => item.until > now && item.outcome === "sent" && (item.messageKey === messageKey || item.key === messageKey));
       if (sent) return { kind: "already_posted", at: sent.at };
-      return { kind: "canceled" };
+      return { kind: "not_found" };
     });
   }
 

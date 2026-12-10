@@ -1,4 +1,7 @@
-/** Stable id: sha256 of site, chat path, message index, and text. A retry posts the same id. */
+/**
+ * Job id for one attempt. A canceled attempt keeps this id; the next attempt of the same
+ * message uses a higher generation. The page never uses this as the message's identity.
+ */
 export async function messageExternalId(parts: {
   site: string;
   path: string;
@@ -9,6 +12,43 @@ export async function messageExternalId(parts: {
   const generation = parts.generation ?? 0;
   const material = [parts.site, parts.path, String(parts.index), parts.text, String(generation)].join("\u001f");
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(material));
+  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+/** Trim, collapse whitespace, and treat CRLF and LF as the same. A trailing newline does not change identity. */
+export function normalizeMessageText(text: string): string {
+  return text.replace(/\r\n/g, "\n").replace(/\r/g, "\n").replace(/\s+/g, " ").trim();
+}
+
+/** The chat in this URL. The path, without a query or a trailing slash. Position is not part of it. */
+export function conversationIdFromUrl(url: string): string {
+  try {
+    const path = new URL(url, "https://localhost").pathname.replace(/\/+$/, "");
+    return path || "/";
+  } catch {
+    return "/";
+  }
+}
+
+/**
+ * Identity of one chat message. Site, the conversation path, and either the site's own
+ * message id or a hash of the normalized text. Index and raw whitespace are not included,
+ * so a trailing newline or messages loading above this one do not change the key.
+ */
+export async function stableMessageKey(parts: {
+  site: string;
+  url: string;
+  siteMessageId?: string | null;
+  text: string;
+}): Promise<string> {
+  const conversation = conversationIdFromUrl(parts.url);
+  const siteId = parts.siteMessageId?.trim() ?? "";
+  const identity = siteId ? `id:${siteId}` : `text:${await sha256(normalizeMessageText(parts.text))}`;
+  return [parts.site, conversation, identity].join("\u001f");
+}
+
+async function sha256(text: string): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
   return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 

@@ -4,7 +4,8 @@ import path from "node:path";
 import { JSDOM } from "jsdom";
 import { describe, expect, it } from "vitest";
 import { claudeSelectors } from "../src/adapters/claude";
-import { findComposer, findThread, insertAtCaret, latestTurns, readMessages } from "../src/adapters/read";
+import { findComposer, findThread, insertAtCaret, latestTurns, messageOnBlock, readMessages, watchThread } from "../src/adapters/read";
+import { stableMessageKey } from "../src/domain/external-id";
 import { chatgptSelectors } from "../src/adapters/chatgpt";
 
 const fixture = (name: string) => new JSDOM(readFileSync(path.join(process.cwd(), "test/fixtures", name), "utf8")).window.document;
@@ -29,6 +30,51 @@ describe("claude adapter", () => {
     insertAtCaret(composer!, "Hello");
     expect(composer!.textContent).toContain("keep this draft");
     expect(composer!.textContent).toContain("Hello");
+  });
+
+  it("reads data-message-id from the fixture and leaves messages without one unidentified", () => {
+    const messages = readMessages(fixture("claude.html"), claudeSelectors);
+    expect(messages.find((message) => message.text === "Latest user note from Claude")?.siteId).toBe("u2");
+    expect(messages.find((message) => message.text === "Earlier user thought")?.siteId).toBeNull();
+    expect(messages.find((message) => message.text.includes("assistant"))?.siteId).toBeNull();
+  });
+
+  it("gives a new message a pill after the message list is replaced", async () => {
+    for (const changeUrl of [false, true]) {
+      const dom = new JSDOM(`<main id="old"><div data-testid="user-message">old</div></main>`, { url: "https://claude.ai/chat/one" });
+      const doc = dom.window.document;
+      const seen: string[] = [];
+      const stop = watchThread(doc, () => claudeSelectors, () => {
+        seen.push(readMessages(doc, claudeSelectors).map((message) => message.text).join("|"));
+      });
+      const next = doc.createElement("main");
+      next.id = "new";
+      if (changeUrl) dom.window.history.pushState({}, "", "/chat/two");
+      doc.body.replaceChildren(next);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      const bubble = doc.createElement("div");
+      bubble.setAttribute("data-testid", "user-message");
+      bubble.textContent = "fresh";
+      next.append(bubble);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(seen.some((row) => row.includes("fresh"))).toBe(true);
+      stop();
+    }
+  });
+
+  it("reads the grown text of a streaming message and keeps its site id", async () => {
+    const dom = new JSDOM(`<main><div data-testid="assistant-message" data-message-id="a1"><div class="markdown">QA partial</div></div></main>`, { url: "https://chatgpt.com/c/abc12345" });
+    const doc = dom.window.document;
+    const block = doc.querySelector("[data-message-id='a1']") as HTMLElement;
+    const before = messageOnBlock(doc, claudeSelectors, block);
+    const key = await stableMessageKey({ site: "chatgpt", url: doc.URL, text: before?.text ?? "", siteMessageId: before?.siteId });
+    const body = block.querySelector(".markdown");
+    if (body) body.textContent = "QA partial PLUS FINAL ANSWER";
+    const after = messageOnBlock(doc, claudeSelectors, block);
+    expect(after?.text).toBe("QA partial PLUS FINAL ANSWER");
+    expect(after?.siteId).toBe("a1");
+    const grown = await stableMessageKey({ site: "chatgpt", url: doc.URL, text: after?.text ?? "", siteMessageId: after?.siteId });
+    expect(grown).toBe(key);
   });
 
   it("watches the message list, and the document body only when that list is missing", () => {

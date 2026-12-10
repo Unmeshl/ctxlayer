@@ -1,8 +1,8 @@
 import css from "../ui/ui.css";
 import { checkIcon, layersIcon, upIcon } from "../ui/icons";
-import { findComposer, findComposerBox, findThread, insertAtCaret, readMessages, undoInsert, type ChatMessage } from "../adapters/read";
+import { findComposer, findComposerBox, insertAtCaret, messageOnBlock, readMessages, undoInsert, watchThread, type ChatMessage } from "../adapters/read";
 import { pillStyle, placeComposerPill, popoverPlacement, themeFromBackground, type Box } from "../domain/anchor";
-import { messageExternalId, shouldAutoPreview } from "../domain/external-id";
+import { shouldAutoPreview, stableMessageKey } from "../domain/external-id";
 import type { InsertDraft } from "../domain/format";
 import { POST_COPY, batchPostedToast, postedToast, roomRejected, waitingBody, waitingToast } from "../domain/post-copy";
 import { formatClock } from "../domain/format";
@@ -10,6 +10,7 @@ import { POST_CAP } from "../shared/settings";
 import type { SiteId, SiteSelectors } from "../shared/types";
 
 interface TrackedPost {
+  messageKey?: string;
   index: number;
   path: string;
   status: "waiting" | "failed" | "expired" | "posted";
@@ -32,6 +33,15 @@ interface PageStatus {
 
 const seenAuto = new Set<string>();
 let activeRoom = "";
+let refreshPill: () => Promise<void> = async () => undefined;
+let activeSelectors: SiteSelectors = {
+  composer: [],
+  composerBox: [],
+  userMessage: [],
+  assistantMessage: [],
+  actionRow: [],
+  messageText: [],
+};
 
 export function startPage(site: SiteId, base: SiteSelectors): void {
   const flag = `__ctxlayer_${site}`;
@@ -74,7 +84,7 @@ export function startPage(site: SiteId, base: SiteSelectors): void {
       return;
     }
     if (message.type === "open-selection" && typeof message.text === "string") {
-      void openSelection(site, status, message.text, hosts);
+      void openSelection(site, status, selectors, message.text, hosts);
       sendResponse({ ok: true });
       return;
     }
@@ -92,16 +102,26 @@ export function startPage(site: SiteId, base: SiteSelectors): void {
     arm();
   });
 
+  refreshPill = async () => {
+    const next = (await chrome.runtime.sendMessage({ type: "page-status", site })) as PageStatus;
+    status = next ?? status;
+    activeRoom = status.room || "";
+    if (next?.selectors) selectors = next.selectors;
+    if (!status.enabled) return;
+    await mount(site, selectors, status, hosts);
+  };
+
   function arm(): void {
-    const draw = () => mount(site, selectors, status, hosts);
+    const draw = () => {
+      void mount(site, selectors, status, hosts);
+    };
+    if (!armed) {
+      armed = true;
+      watchThread(document, () => selectors, () => schedule(draw));
+      window.addEventListener("resize", () => schedule(draw));
+      document.addEventListener("scroll", () => schedule(draw), true);
+    }
     draw();
-    if (armed) return;
-    armed = true;
-    const watch = findThread(document, selectors);
-    const observer = new MutationObserver(() => schedule(draw));
-    observer.observe(watch, { childList: true, subtree: true });
-    window.addEventListener("resize", () => schedule(draw));
-    document.addEventListener("scroll", () => schedule(draw), true);
   }
 }
 
@@ -111,26 +131,42 @@ function schedule(draw: () => void): void {
   scheduled = window.setTimeout(draw, 200);
 }
 
-function mount(site: SiteId, selectors: SiteSelectors, status: PageStatus, hosts: Map<string, HTMLElement>): void {
+let mountGeneration = 0;
+
+async function mount(site: SiteId, selectors: SiteSelectors, status: PageStatus, hosts: Map<string, HTMLElement>): Promise<void> {
+  const generation = ++mountGeneration;
+  activeSelectors = selectors;
   mountComposer(selectors, hosts);
   const messages = readMessages(document, selectors);
-  const live = new Set<string>();
-  for (const message of messages) {
-    const key = `m${message.index}`;
-    live.add(key);
-    mountPost(site, status, message, hosts);
-    if (shouldAutoPreview(status.autoSave, message.role, seenAuto.has(messageKey(message)))) {
-      seenAuto.add(messageKey(message));
-      const host = hosts.get(key);
-      if (host?.shadowRoot) void openPost(host.shadowRoot, site, status, message, 0);
+  const rows = await Promise.all(messages.map(async (message) => ({
+    message,
+    messageKey: await stableMessageKey({ site, url: location.href, siteMessageId: message.siteId, text: message.text }),
+    pillKey: pillKey(message),
+  })));
+  if (generation !== mountGeneration) return;
+  const live = new Set<string>(["composer", "selection"]);
+  for (const row of rows) {
+    live.add(row.pillKey);
+    mountPost(site, status, row.message, row.messageKey, row.pillKey, hosts);
+    if (shouldAutoPreview(status.autoSave, row.message.role, seenAuto.has(row.messageKey))) {
+      seenAuto.add(row.messageKey);
+      const host = hosts.get(row.pillKey);
+      if (host?.shadowRoot) void openPost(host.shadowRoot, site, status, selectors, row.message, 0);
     }
   }
   for (const [key, host] of hosts) {
-    if (key !== "composer" && key !== "selection" && !live.has(key)) {
+    if (!live.has(key)) {
       host.remove();
       hosts.delete(key);
     }
   }
+}
+
+function pillKey(message: ChatMessage): string {
+  if (message.siteId) return `id:${message.siteId}`;
+  const block = message.block;
+  if (!block.dataset.ctxlayerNode) block.dataset.ctxlayerNode = crypto.randomUUID();
+  return `node:${block.dataset.ctxlayerNode}`;
 }
 
 function mountComposer(selectors: SiteSelectors, hosts: Map<string, HTMLElement>): void {
@@ -158,19 +194,26 @@ function mountComposer(selectors: SiteSelectors, hosts: Map<string, HTMLElement>
   themeHost(host, box);
 }
 
-function mountPost(site: SiteId, status: PageStatus, message: ChatMessage, hosts: Map<string, HTMLElement>): void {
-  const key = `m${message.index}`;
+function mountPost(site: SiteId, status: PageStatus, message: ChatMessage, messageKey: string, key: string, hosts: Map<string, HTMLElement>): void {
   let host = hosts.get(key);
   if (!host) {
     host = makeHost(key);
     hosts.set(key, host);
+    const block = message.block;
     const pill = button(host.shadowRoot!, "pbtn", [upIcon(), "Post to room"], `Post this message to ${status.room || "the room"}`);
-    pill.addEventListener("click", () => void openPost(host!.shadowRoot!, site, status, message, 0));
+    pill.addEventListener("click", () => {
+      const fresh = messageOnBlock(document, activeSelectors, block) ?? message;
+      void openPost(host!.shadowRoot!, site, status, activeSelectors, fresh, 0);
+    });
   }
-  const matches = (status.posts ?? []).filter((job) => job.index === message.index && job.path === location.pathname);
+  host.dataset.ctxKey = messageKey;
+  const matches = (status.posts ?? []).filter((job) => job.messageKey === messageKey);
   const tracked = matches.find((job) => job.status !== "posted" && job.status !== "expired") ?? matches.find((job) => job.status === "posted") ?? matches[0];
   const pill = host.shadowRoot?.querySelector(".pbtn");
-  if (pill) paintTrackedPill(pill, tracked);
+  if (pill) {
+    if (tracked) paintTrackedPill(pill, tracked);
+    else if (!pill.classList.contains("busy")) restorePill(pill, status);
+  }
   if (message.actionRow) {
     host.className = "layer";
     if (host.parentElement !== message.actionRow) message.actionRow.append(host);
@@ -268,12 +311,17 @@ async function openInsert(root: ShadowRoot, selectors: SiteSelectors): Promise<v
   pop.onClose(() => root.removeEventListener("keydown", onKey));
 }
 
-async function postKey(site: SiteId, message: ChatMessage): Promise<string> {
-  return messageExternalId({ site, path: location.pathname, index: message.index, text: message.text, generation: 0 });
+function currentMessage(selectors: SiteSelectors, message: ChatMessage): ChatMessage {
+  return messageOnBlock(document, selectors, message.block) ?? message;
 }
 
-async function openPost(root: ShadowRoot, site: SiteId, status: PageStatus, message: ChatMessage, generation: number): Promise<void> {
-  const messageKey = await postKey(site, message);
+async function postKey(site: SiteId, message: ChatMessage): Promise<string> {
+  return stableMessageKey({ site, url: location.href, siteMessageId: message.siteId, text: message.text });
+}
+
+async function openPost(root: ShadowRoot, site: SiteId, status: PageStatus, selectors: SiteSelectors, message: ChatMessage, generation: number): Promise<void> {
+  const opened = currentMessage(selectors, message);
+  const messageKey = await postKey(site, opened);
   const result = (await chrome.runtime.sendMessage({
     type: "preview-post",
     messageKey,
@@ -281,7 +329,9 @@ async function openPost(root: ShadowRoot, site: SiteId, status: PageStatus, mess
     path: location.pathname,
     index: message.index,
     role: message.role,
-    text: message.text,
+    text: opened.text,
+    url: location.href,
+    siteMessageId: opened.siteId,
   })) as {
     ok?: boolean;
     state?: string;
@@ -301,7 +351,7 @@ async function openPost(root: ShadowRoot, site: SiteId, status: PageStatus, mess
     return;
   }
   if (result.state === "expired") {
-    openExpired(root, site, status, message, messageKey);
+    openExpired(root, site, status, selectors, message, messageKey);
     return;
   }
   if (result.already && generation === 0) {
@@ -312,7 +362,7 @@ async function openPost(root: ShadowRoot, site: SiteId, status: PageStatus, mess
       smallButton("Close", false, () => pop.close()),
       smallButton("Post again…", false, () => {
         pop.close();
-        void openPost(root, site, status, message, generation + 1);
+        void openPost(root, site, status, selectors, message, generation + 1);
       }),
     );
     return;
@@ -378,15 +428,18 @@ async function openPost(root: ShadowRoot, site: SiteId, status: PageStatus, mess
       }
       const approved = area.value;
       pop.close();
-      const messageKey = await postKey(site, message);
+      const fresh = currentMessage(selectors, message);
+      const messageKey = await postKey(site, fresh);
       const sent = (await chrome.runtime.sendMessage({
         type: "confirm-post",
         messageKey,
         site,
         path: location.pathname,
-        index: message.index,
-        role: message.role,
-        raw: message.text,
+        index: fresh.index,
+        role: fresh.role,
+        raw: fresh.text,
+        url: location.href,
+        siteMessageId: fresh.siteId,
         approved,
         again: generation > 0,
       })) as { ok?: boolean; kind?: string; reason?: string };
@@ -410,7 +463,7 @@ async function openPost(root: ShadowRoot, site: SiteId, status: PageStatus, mess
       if (sent?.kind === "expired") {
         paintFailed(pill, true);
         toast(root, POST_COPY.expiredBody, { icon: "none" });
-        openExpired(root, site, status, message, messageKey);
+        openExpired(root, site, status, selectors, message, messageKey);
         return;
       }
       if (!sent?.ok) {
@@ -445,7 +498,7 @@ async function openPost(root: ShadowRoot, site: SiteId, status: PageStatus, mess
   }
 }
 
-async function openSelection(site: SiteId, status: PageStatus, text: string, hosts: Map<string, HTMLElement>): Promise<void> {
+async function openSelection(site: SiteId, status: PageStatus, selectors: SiteSelectors, text: string, hosts: Map<string, HTMLElement>): Promise<void> {
   let host = hosts.get("selection");
   if (!host) {
     host = makeHost("selection");
@@ -460,8 +513,9 @@ async function openSelection(site: SiteId, status: PageStatus, text: string, hos
     order: 0,
     block: host,
     actionRow: null,
+    siteId: null,
   };
-  await openPost(host.shadowRoot!, site, status, message, 0);
+  await openPost(host.shadowRoot!, site, status, selectors, message, 0);
 }
 
 function restorePill(pill: Element | null, status: PageStatus): void {
@@ -470,10 +524,6 @@ function restorePill(pill: Element | null, status: PageStatus): void {
   pill.classList.remove("busy", "warn", "danger", "done");
   pill.replaceChildren(upIcon(), document.createTextNode("Post to room"));
   pill.setAttribute("aria-label", `Post this message to ${status.room || "the room"}`);
-}
-
-function messageKey(message: ChatMessage): string {
-  return `${message.index}:${message.text.slice(0, 80)}`;
 }
 
 function makeHost(id: string): HTMLElement {
@@ -674,7 +724,7 @@ function openFailed(root: ShadowRoot, room: string, key: string, reason: "reject
   );
 }
 
-function openExpired(root: ShadowRoot, site: SiteId, status: PageStatus, message: ChatMessage, key: string): void {
+function openExpired(root: ShadowRoot, site: SiteId, status: PageStatus, selectors: SiteSelectors, message: ChatMessage, key: string): void {
   const pop = popover(root, POST_COPY.expiredPill, "below");
   pop.body.append(hint(POST_COPY.expiredBody));
   const pill = root.querySelector(".pbtn");
@@ -686,13 +736,17 @@ function openExpired(root: ShadowRoot, site: SiteId, status: PageStatus, message
     }),
     smallButton(POST_COPY.postAgain, false, () => {
       pop.close();
-      void openPost(root, site, status, message, 1);
+      void openPost(root, site, status, selectors, message, 1);
     }),
   );
 }
 
 async function cancelQueued(root: ShadowRoot, key: string, pill: Element | null, room = ""): Promise<void> {
   const result = (await chrome.runtime.sendMessage({ type: "cancel-post", messageKey: key })) as { kind?: string; at?: number | null };
+  if (result?.kind === "not_found") {
+    await refreshPill();
+    return;
+  }
   if (result?.kind === "already_posted") {
     paintPosted(pill, result.at);
     toast(root, postedToast(room));
@@ -718,10 +772,17 @@ async function retryQueued(root: ShadowRoot, key: string, pill: Element | null, 
   else paintFailed(pill, false);
 }
 
-function applyFlush(site: SiteId, status: PageStatus, hosts: Map<string, HTMLElement>, message: { sent?: { index: number; path: string; site: string; at: number; room: string }[]; expired?: { index: number; path: string; site: string }[]; failed?: { index: number; path: string; site: string } | null }): void {
-  const sent = (message.sent ?? []).filter((item) => item.site === site && item.path === location.pathname);
+function applyFlush(site: SiteId, status: PageStatus, hosts: Map<string, HTMLElement>, message: { sent?: { messageKey?: string; site: string; at: number; room: string }[]; expired?: { messageKey?: string; site: string }[]; failed?: { messageKey?: string; site: string } | null }): void {
+  const pillFor = (messageKey?: string) => {
+    if (!messageKey) return null;
+    for (const host of hosts.values()) {
+      if (host.dataset.ctxKey === messageKey) return host.shadowRoot?.querySelector(".pbtn") ?? null;
+    }
+    return null;
+  };
+  const sent = (message.sent ?? []).filter((item) => item.site === site);
   for (const item of sent) {
-    const pill = hosts.get(`m${item.index}`)?.shadowRoot?.querySelector(".pbtn");
+    const pill = pillFor(item.messageKey);
     if (pill instanceof HTMLElement) {
       pill.classList.remove("warn", "danger", "busy");
       pill.classList.add("done");
@@ -730,15 +791,13 @@ function applyFlush(site: SiteId, status: PageStatus, hosts: Map<string, HTMLEle
     }
   }
   for (const item of message.expired ?? []) {
-    if (item.site !== site || item.path !== location.pathname) continue;
-    paintFailed(hosts.get(`m${item.index}`)?.shadowRoot?.querySelector(".pbtn") ?? null, true);
+    if (item.site !== site) continue;
+    paintFailed(pillFor(item.messageKey), true);
   }
-  if (message.failed && message.failed.site === site && message.failed.path === location.pathname) {
-    paintFailed(hosts.get(`m${message.failed.index}`)?.shadowRoot?.querySelector(".pbtn") ?? null, false);
-  }
+  if (message.failed && message.failed.site === site) paintFailed(pillFor(message.failed.messageKey), false);
   if (sent.length) {
-    const root = hosts.get(`m${sent[0].index}`)?.shadowRoot;
-    if (root) toast(root, batchPostedToast(sent[0].room || status.room, sent.length), { icon: "check" });
+    const root = pillFor(sent[0].messageKey)?.getRootNode();
+    if (root instanceof ShadowRoot) toast(root, batchPostedToast(sent[0].room || status.room, sent.length), { icon: "check" });
   }
 }
 

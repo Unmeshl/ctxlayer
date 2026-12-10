@@ -2,7 +2,7 @@ import { readFileSync, readdirSync, statSync } from "node:fs";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { flushPostJobs } from "../src/background/actions";
-import { PostStore, queueStorageKey, type QueueState } from "../src/posts/store";
+import { loggedJobId, PostStore, queueStorageKey, type QueueState } from "../src/posts/store";
 import { DEFAULT_SETTINGS } from "../src/shared/settings";
 import type { PostJob } from "../src/posts/job";
 
@@ -45,6 +45,38 @@ describe("queue storage", () => {
     await posts.put(job("old-job", 1));
     await posts.put(job("new-job", 2));
     expect((await posts.list()).map((item) => item.key)).toEqual(["new-job"]);
+  });
+
+  it("logs the live job id, not an older canceled one", async () => {
+    const posts = new PostStore("logged-id");
+    const waiting = (key: string, messageKey: string): PostJob => ({
+      key,
+      messageKey,
+      externalId: key,
+      extId: key,
+      thread: "room",
+      role: "user",
+      raw: "raw",
+      summary: "summary",
+      scope: "",
+      layerId: "",
+      site: "claude",
+      path: "/chat/abc",
+      index: 3,
+      generation: 1,
+      enqueuedAt: 2,
+      phase: "save",
+      localId: null,
+      pointer: null,
+      status: "waiting",
+      failReason: "",
+      sentAt: null,
+    });
+    await posts.put(waiting("live-id", "E0"));
+    await posts.complete("old-id", "canceled", null);
+    const state = await posts.load();
+    state.records.push({ key: "old-id", messageKey: "E0", outcome: "canceled", at: null, until: Date.now() + 60_000 });
+    expect(loggedJobId(state, "E0")).toBe("live-id");
   });
 
   it("only store.ts names the queue key", () => {

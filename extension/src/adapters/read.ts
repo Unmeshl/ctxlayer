@@ -7,6 +7,8 @@ export interface ChatMessage {
   order: number;
   block: HTMLElement;
   actionRow: HTMLElement | null;
+  /** The site's own message id, when the adapter's attribute is on this node. */
+  siteId: string | null;
 }
 
 export function queryFirst(root: ParentNode, selectors: string[]): Element | null {
@@ -68,6 +70,68 @@ export function findThread(doc: Document, selectors: SiteSelectors): HTMLElement
   return doc.body;
 }
 
+/** Re-read one message from its node. Streaming updates the text; the node stays. */
+export function messageOnBlock(doc: Document, selectors: SiteSelectors, block: HTMLElement): ChatMessage | null {
+  return readMessages(doc, selectors).find((message) => message.block === block) ?? null;
+}
+
+/**
+ * Watch the message list, and move that watch when the list root is replaced.
+ * The body observer is childList only, with no subtree. A URL change through
+ * pushState, replaceState, or popstate also re-resolves the root.
+ */
+export function watchThread(doc: Document, selectors: () => SiteSelectors, onMutate: () => void): () => void {
+  const ViewObserver = doc.defaultView?.MutationObserver ?? MutationObserver;
+  let current: HTMLElement | null = null;
+  let list: MutationObserver | null = null;
+  const attach = (notify: boolean) => {
+    const next = findThread(doc, selectors());
+    if (current === next && next.isConnected && list) return;
+    list?.disconnect();
+    current = next;
+    list = new ViewObserver(() => onMutate());
+    list.observe(next, { childList: true, subtree: true });
+    if (notify) onMutate();
+  };
+  attach(false);
+  const body = new ViewObserver(() => {
+    const next = findThread(doc, selectors());
+    if (!current || !current.isConnected || next !== current) attach(true);
+  });
+  body.observe(doc.body, { childList: true });
+  const view = doc.defaultView;
+  const onNav = () => {
+    const next = findThread(doc, selectors());
+    if (!current || !current.isConnected || next !== current) attach(true);
+  };
+  view?.addEventListener("popstate", onNav);
+  const hist = view?.history;
+  const push = hist?.pushState.bind(hist);
+  const replace = hist?.replaceState.bind(hist);
+  if (hist && push && replace) {
+    hist.pushState = (data, unused, url) => {
+      push(data, unused, url);
+      onNav();
+    };
+    hist.replaceState = (data, unused, url) => {
+      replace(data, unused, url);
+      onNav();
+    };
+  }
+  const navigation = (view as (Window & { navigation?: EventTarget }) | null)?.navigation;
+  navigation?.addEventListener("navigatesuccess", onNav);
+  return () => {
+    list?.disconnect();
+    body.disconnect();
+    view?.removeEventListener("popstate", onNav);
+    navigation?.removeEventListener("navigatesuccess", onNav);
+    if (hist && push && replace) {
+      hist.pushState = push;
+      hist.replaceState = replace;
+    }
+  };
+}
+
 export function findComposer(doc: Document, selectors: SiteSelectors): HTMLElement | null {
   const el = queryFirst(doc, selectors.composer);
   return isHtml(el) ? el : null;
@@ -94,7 +158,16 @@ function toMessage(el: Element, role: ChatMessage["role"], selectors: SiteSelect
     order: elementOrder(block),
     block,
     actionRow: isHtml(row) ? row : null,
+    siteId: siteMessageId(block, selectors),
   };
+}
+
+function siteMessageId(block: HTMLElement, selectors: SiteSelectors): string | null {
+  for (const name of selectors.messageId ?? []) {
+    const value = block.getAttribute(name)?.trim();
+    if (value) return value;
+  }
+  return null;
 }
 
 function isHtml(el: Element | null): el is HTMLElement {

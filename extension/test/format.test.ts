@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { formatInsert } from "../src/domain/format";
-import { messageExternalId, shouldAutoPreview } from "../src/domain/external-id";
+import { messageExternalId, stableMessageKey, shouldAutoPreview } from "../src/domain/external-id";
 import { hashBodies } from "../src/raw/hash";
 import { createHash } from "node:crypto";
 import { DEFAULT_SETTINGS } from "../src/shared/settings";
@@ -44,6 +44,20 @@ describe("external id", () => {
     const again = await messageExternalId({ site: "claude", path: "/chat/1", index: 2, text: "hello", generation: 1 });
     expect(first).toBe(retry);
     expect(again).not.toBe(first);
+  });
+
+  it("keeps the same message key across a trailing newline and a new position", async () => {
+    const url = "https://claude.ai/chat/abc12345";
+    const base = await stableMessageKey({ site: "claude", url, text: "X", siteMessageId: null });
+    const newline = await stableMessageKey({ site: "claude", url, text: "X\n", siteMessageId: null });
+    const spaced = await stableMessageKey({ site: "claude", url, text: "X\r\n", siteMessageId: null });
+    expect(newline).toBe(base);
+    expect(spaced).toBe(base);
+    const otherChat = await stableMessageKey({ site: "claude", url: "https://claude.ai/chat/other999", text: "X", siteMessageId: null });
+    expect(otherChat).not.toBe(base);
+    const partial = await stableMessageKey({ site: "chatgpt", url: "https://chatgpt.com/c/abc12345", text: "QA partial", siteMessageId: "turn-1" });
+    const grown = await stableMessageKey({ site: "chatgpt", url: "https://chatgpt.com/c/abc12345", text: "QA partial PLUS FINAL ANSWER", siteMessageId: "turn-1" });
+    expect(grown).toBe(partial);
   });
 
   it("does not auto-preview unless the switch is on", () => {

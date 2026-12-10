@@ -2,8 +2,8 @@ import { CtxApi } from "../api/client";
 import { OAUTH } from "../api/routes";
 import { cancelQueuedJob, flushPostJobs, loadInsertPreview, postPrefill, sendApprovedPost, settleReportedPost } from "./actions";
 import { withQueueLock } from "../posts/lock";
-import { liveJob, messageKeyOf, messageSurface, PostStore } from "../posts/store";
-import { messageExternalId } from "../domain/external-id";
+import { liveJob, loggedJobId, messageKeyOf, messageSurface, PostStore } from "../posts/store";
+import { stableMessageKey } from "../domain/external-id";
 import { formatClock } from "../domain/format";
 import { flushWhenOnline, RawStore } from "../raw/client";
 import { probeServer } from "../domain/connection";
@@ -235,13 +235,7 @@ async function previewInsert(): Promise<Record<string, unknown>> {
 async function previewPost(message: Record<string, unknown>): Promise<Record<string, unknown>> {
   const settings = await load();
   if (!settings.credential) return { ok: false, state: "signedout", room: settings.thread };
-  const messageKey = String(message.messageKey ?? "") || await messageExternalId({
-    site: String(message.site ?? ""),
-    path: String(message.path ?? ""),
-    index: Number(message.index ?? 0),
-    text: String(message.text ?? ""),
-    generation: 0,
-  });
+  const messageKey = await messageKeyFrom(message, String(message.text ?? ""));
   const state = await posts().load();
   const job = liveJob(state, messageKey) ?? state.jobs.find((item) => messageKeyOf(item) === messageKey && item.status === "expired") ?? null;
   const posted = await readPosted();
@@ -265,13 +259,7 @@ async function confirmPost(message: Record<string, unknown>): Promise<Record<str
   const settings = await load();
   const role = message.role === "assistant" ? "assistant" : "user";
   const raw = String(message.raw ?? "");
-  const messageKey = String(message.messageKey ?? "") || await messageExternalId({
-    site: String(message.site ?? ""),
-    path: String(message.path ?? ""),
-    index: Number(message.index ?? 0),
-    text: raw,
-    generation: 0,
-  });
+  const messageKey = await messageKeyFrom(message, raw);
   try {
     const result = await sendApprovedPost(
       settings,
@@ -291,9 +279,7 @@ async function confirmPost(message: Record<string, unknown>): Promise<Record<str
       { api: api(settings), raw: rawStore(settings), posts: posts() },
     );
     const logged = await posts().load();
-    const jobId = logged.records.find((item) => (item.messageKey === messageKey || item.key === messageKey) && item.until > Date.now())?.key
-      ?? liveJob(logged, messageKey)?.key
-      ?? messageKey;
+    const jobId = loggedJobId(logged, messageKey);
     if (result.kind === "posted") {
       if (result.at != null) await rememberPost(message, raw, messageKey, result.at);
       return { kind: "posted", ok: true, duplicate: result.duplicate, jobId };
@@ -317,6 +303,7 @@ async function pageStatus(site: SiteId): Promise<Record<string, unknown>> {
     selectors: applySelectorOverrides(BASE_SELECTORS[site], overrides[site]),
     posts: [
       ...(await posts().list()).filter((job) => job.site === site).map((job) => ({
+        messageKey: job.messageKey || job.key,
         index: job.index,
         path: job.path,
         status: job.status,
@@ -327,9 +314,10 @@ async function pageStatus(site: SiteId): Promise<Record<string, unknown>> {
         summary: job.summary,
         postedAt: job.sentAt,
       })),
-      ...Object.values(await readPosted())
-        .filter((item) => item.site === site && typeof item.index === "number")
-        .map((item) => ({
+      ...Object.entries(await readPosted())
+        .filter(([, item]) => item.site === site)
+        .map(([messageKey, item]) => ({
+          messageKey,
           index: item.index,
           path: item.path ?? "",
           status: "posted",
@@ -598,7 +586,7 @@ async function flushAllOnce(settings: Settings): Promise<void> {
   for (const job of report.sent) {
     if (job.sentAt == null) continue;
     await rememberPost(
-      { site: job.site, path: job.path, index: job.index, generation: 0 },
+      { site: job.site, path: job.path, index: job.index, generation: 0, messageKey: job.messageKey || job.key },
       job.raw,
       job.externalId,
       job.sentAt,
@@ -606,15 +594,16 @@ async function flushAllOnce(settings: Settings): Promise<void> {
   }
   await tellAll({
     type: "posts-flushed",
-    sent: report.sent.filter((job) => job.sentAt != null).map((job) => ({ index: job.index, path: job.path, site: job.site, at: job.sentAt, room: job.thread })),
-    expired: report.expired.map((job) => ({ index: job.index, path: job.path, site: job.site })),
-    failed: report.failed ? { index: report.failed.index, path: report.failed.path, site: report.failed.site, reason: report.failed.failReason, room: report.failed.thread } : null,
+    sent: report.sent.filter((job) => job.sentAt != null).map((job) => ({ messageKey: job.messageKey || job.key, site: job.site, at: job.sentAt, room: job.thread })),
+    expired: report.expired.map((job) => ({ messageKey: job.messageKey || job.key, site: job.site })),
+    failed: report.failed ? { messageKey: report.failed.messageKey || report.failed.key, site: report.failed.site, reason: report.failed.failReason, room: report.failed.thread } : null,
   });
 }
 
 async function cancelPost(key: string): Promise<Record<string, unknown>> {
   const result = await cancelQueuedJob(posts(), key);
   if (result.kind === "already_posted") return { kind: "already_posted", ok: true, at: result.at };
+  if (result.kind === "not_found") return { kind: "not_found", ok: false };
   return { kind: "canceled", ok: true };
 }
 
@@ -641,14 +630,19 @@ function rawStore(settings: Settings): RawStore {
   });
 }
 
-async function rememberPost(message: Record<string, unknown>, raw: string, externalId: string, at: number): Promise<void> {
-  const baseId = await messageExternalId({
+async function messageKeyFrom(message: Record<string, unknown>, text: string): Promise<string> {
+  const given = String(message.messageKey ?? "");
+  if (given) return given;
+  return stableMessageKey({
     site: String(message.site ?? ""),
-    path: String(message.path ?? ""),
-    index: Number(message.index ?? 0),
-    text: raw,
-    generation: 0,
+    url: String(message.url ?? message.path ?? "/"),
+    siteMessageId: typeof message.siteMessageId === "string" ? message.siteMessageId : null,
+    text,
   });
+}
+
+async function rememberPost(message: Record<string, unknown>, raw: string, externalId: string, at: number): Promise<void> {
+  const baseId = await messageKeyFrom(message, raw);
   const posted = await readPosted();
   posted[baseId] = {
     at,

@@ -2,7 +2,7 @@ import { CtxApi } from "../api/client";
 import { formatClock, formatInsert, type InsertDraft } from "../domain/format";
 import { messageExternalId } from "../domain/external-id";
 import { stepPost, type FailReason, type PostJob } from "../posts/job";
-import { dropJob, enqueue, finish, liveJob, recordOf, withQueue, type PostStore, type QueueState } from "../posts/store";
+import { dropJob, enqueue, finish, liveJob, messageKeyOf, recordOf, withQueue, type PostStore, type QueueState } from "../posts/store";
 import type { RawStore, SaveInput } from "../raw/client";
 import { POST_CAP } from "../shared/settings";
 import type { Settings } from "../shared/types";
@@ -129,10 +129,11 @@ export async function sendApprovedPost(
   return settleReportedPost(stored.key, report, deps.posts);
 }
 
-export async function cancelQueuedJob(posts: PostStore, messageKey: string): Promise<PostResult> {
-  const result = await posts.cancel(messageKey);
-  if (result.kind === "already_posted") return { kind: "already_posted", at: result.at };
-  return { kind: "canceled" };
+export async function cancelQueuedJob(
+  posts: PostStore,
+  messageKey: string,
+): Promise<{ kind: "canceled" } | { kind: "already_posted"; at: number | null } | { kind: "not_found" }> {
+  return posts.cancel(messageKey);
 }
 
 export async function flushPostJobs(
@@ -233,7 +234,11 @@ function postDeps(
 
 function dropExpiredSiblings(state: QueueState, job: PostJob): void {
   state.jobs = state.jobs.filter(
-    (other) => !(other.key !== job.key && other.status === "expired" && other.site === job.site && other.path === job.path && other.index === job.index),
+    (other) => {
+      if (other.key === job.key || other.status !== "expired") return true;
+      if (job.messageKey && messageKeyOf(other) === job.messageKey) return false;
+      return !(other.site === job.site && other.path === job.path && other.index === job.index);
+    },
   );
 }
 

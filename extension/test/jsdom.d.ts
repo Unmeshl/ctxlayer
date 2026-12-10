@@ -1,6 +1,6 @@
 declare module "jsdom" {
   export class JSDOM {
-    constructor(html: string);
-    window: { document: Document };
+    constructor(html: string, options?: { url?: string });
+    window: Window & { document: Document };
   }
 }

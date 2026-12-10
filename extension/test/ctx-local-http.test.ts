@@ -4,6 +4,7 @@ import { CtxApi } from "../src/api/client";
 import { cancelQueuedJob, flushPostJobs, sendApprovedPost, settleReportedPost } from "../src/background/actions";
 import { probeServer } from "../src/domain/connection";
 import { postSurface } from "../src/posts/job";
+import { stableMessageKey } from "../src/domain/external-id";
 import { messageSurface, PostStore } from "../src/posts/store";
 import { RawStore } from "../src/raw/client";
 import { RawQueue } from "../src/raw/queue";
@@ -672,6 +673,40 @@ describe("extension client against real http_server.py and mockctx", () => {
       { api: sibApi, raw: sibRaw, posts: expired },
     );
     expect((await expired.list()).filter((job) => job.status === "expired")).toEqual([]);
+  });
+
+  it("treats a trailing newline and a shifted position as the same message", async () => {
+    const url = "https://claude.ai/chat/abc12345";
+    const key = await stableMessageKey({ site: "claude", url, text: "X", siteMessageId: null });
+    expect(await stableMessageKey({ site: "claude", url, text: "X\n", siteMessageId: null })).toBe(key);
+    const posts = new PostStore("stable-key");
+    const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).includes("/ingest")) throw new Error("down");
+      return fetch(input, init);
+    }) as typeof fetch;
+    const rawStore = new RawStore({ base, token, fetchImpl, queue: new RawQueue(indexedDB, () => Date.now(), "stable-raw") });
+    const api = new CtxApi({ base, token, fetchImpl, sleep: async () => undefined, attempts: 1 });
+    const settings = { ...DEFAULT_SETTINGS, credential: token, serverUrl: base, thread: "stable-room", layerId: "", scope: "" as const };
+    const input = {
+      raw: "X",
+      approved: "X summary",
+      role: "user" as const,
+      extId: "X",
+      externalId: key,
+      messageKey: key,
+      site: "claude",
+      path: "/chat/abc12345",
+      index: 6,
+    };
+    const before = ingestCount(await (await fetch(`${control}/seen`)).json());
+    expect((await sendApprovedPost(settings, input, { api, raw: rawStore, posts })).kind).toBe("queued");
+    expect((await sendApprovedPost(settings, { ...input, raw: "X\n", index: 9 }, { api, raw: rawStore, posts })).kind).toBe("queued");
+    expect((await posts.list()).filter((job) => job.status === "waiting")).toHaveLength(1);
+    expect((await cancelQueuedJob(posts, key)).kind).toBe("canceled");
+    expect(await posts.waiting()).toEqual([]);
+    expect(messageSurface(await posts.load(), key)).toBe("default");
+    expect(ingestCount(await (await fetch(`${control}/seen`)).json()) - before).toBe(0);
+    expect((await cancelQueuedJob(posts, key)).kind).toBe("not_found");
   });
 
   it("cancels a re-posted message by its message key, not the old job id", async () => {
