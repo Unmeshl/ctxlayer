@@ -1,6 +1,6 @@
 import { chromium, expect, test } from "@playwright/test";
 import path from "node:path";
-import { startMock } from "./mock-server";
+import { holdNextHasNew, startMock } from "./mock-server";
 
 test("popup is 360px, a failed retest shows one state, and a page without a composer has no pill", async () => {
   const mock = await startMock(8793);
@@ -44,8 +44,10 @@ test("popup is 360px, a failed retest shows one state, and a page without a comp
 
     const popup = await context.newPage();
     await popup.goto(`chrome-extension://${extensionId}/popup.html`);
-    expect((await popup.locator("body.popup-page").boundingBox())?.width).toBe(360);
-    expect((await popup.locator(".popup").boundingBox())?.width).toBe(360);
+    expect(await popup.evaluate(() => document.body.getBoundingClientRect().width)).toBe(360);
+    expect(await popup.evaluate(() => document.documentElement.getBoundingClientRect().width)).toBe(360);
+    await expect(popup.locator("footer")).toContainText("Settings");
+    await expect(popup.locator("#updated")).toContainText(/Updated\s+\d{1,2}:\d{2}\s*[AP]M/);
 
     const options = await context.newPage();
     await options.goto(`chrome-extension://${extensionId}/options.html`);
@@ -70,6 +72,16 @@ test("popup is 360px, a failed retest shows one state, and a page without a comp
       await chrome.scripting.executeScript({ target: { tabId: tab.id }, files: ["content-claude.js"] });
     }, blank.url());
     await expect(blank.getByRole("button", { name: "Room context" })).toHaveCount(0);
+
+    await expect(options.getByText(/Connected as ada/)).toBeVisible();
+    const held = holdNextHasNew();
+    const retest = options.getByRole("button", { name: "Save and test" }).click();
+    await expect(options.locator("#conn-result")).toContainText("Testing");
+    await expect(options.getByText("Connected as")).toHaveCount(0);
+    await expect(options.locator("#save-test")).toBeDisabled();
+    held.release();
+    await retest;
+    await expect(options.getByText(/Connected as ada/)).toBeVisible();
 
     const save = options.getByRole("button", { name: "Save and test" });
     await expect(save).toBeEnabled();

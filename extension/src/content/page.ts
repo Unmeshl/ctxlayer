@@ -365,7 +365,11 @@ async function openPost(root: ShadowRoot, site: SiteId, status: PageStatus, mess
         externalId: result.externalId,
         generation,
       })) as { ok?: boolean; kind?: string; reason?: string };
-      if (sent?.kind === "queued") {
+      if (sent?.kind === "canceled") {
+      if (pill) restorePill(pill, status);
+      return;
+    }
+    if (sent?.kind === "queued") {
         paintWaiting(pill);
         toast(root, waitingToast(result.room || status.room), { icon: "none", action: { label: POST_COPY.cancelPost, onClick: () => void cancelQueued(root, result.externalId ?? "", pill) } });
         return;

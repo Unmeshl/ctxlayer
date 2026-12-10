@@ -136,7 +136,7 @@ select.sel, .sel { min-height: 40px; width: 100%; border: 1px solid var(--ctl); 
 .popup .inline { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 40px; }
 .popup footer { display: flex; justify-content: space-between; align-items: center; padding: 6px 12px 8px; border-top: 1px solid var(--line); font-size: 12px; color: var(--muted); }
 html:has(body.popup-page),
-body.popup-page { margin: 0; width: 360px; min-width: 360px; max-width: 360px; background: var(--panel); }
+body.popup-page { margin: 0; width: 360px; min-width: 360px; overflow: hidden; background: var(--panel); }
 body.opt-page { margin: 0; background: var(--bg); }
 .opt { width: 760px; max-width: 100%; margin: 0 auto; padding: 28px 32px 32px; }
 .opt h1 { font-size: 24px; margin: 0 0 4px; font-weight: 650; }

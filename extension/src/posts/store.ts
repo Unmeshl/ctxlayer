@@ -1,16 +1,29 @@
 import type { PostJob } from "./job";
 
 const DB_NAME = "ctxlayer-posts";
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 const JOBS = "jobs";
+const ENDS = "ends";
 export const CLAIM_LEASE_MS = 2 * 60 * 1000;
+/** How long a finished job stays visible to settle. A few minutes. */
+export const TERMINAL_TTL_MS = 5 * 60 * 1000;
+
+/** One id per service-worker lifetime. A new worker gets a new id, so a dead flush's lease is not live. */
+export const FLUSH_INSTANCE_ID = crypto.randomUUID();
+
+export interface JobEnd {
+  key: string;
+  outcome: "sent" | "canceled" | "expired";
+  at: number | null;
+  until: number;
+}
 
 export class PostStore {
   private chain: Promise<unknown> = Promise.resolve();
 
   constructor(
     private readonly factory: IDBFactory = indexedDB,
-    private readonly dbName: string = DB_NAME,
+    readonly dbName: string = DB_NAME,
   ) {}
 
   list(): Promise<PostJob[]> {
@@ -25,7 +38,7 @@ export class PostStore {
     return this.lock(async () => {
       const db = await openDb(this.factory, this.dbName);
       try {
-        await txDone(db, (jobs) => request(jobs.put(job)));
+        await txDone(db, [JOBS], (tx) => request(tx.objectStore(JOBS).put(job)));
       } finally {
         db.close();
       }
@@ -36,7 +49,7 @@ export class PostStore {
     return this.lock(async () => {
       const db = await openDb(this.factory, this.dbName);
       try {
-        await txDone(db, (jobs) => request(jobs.delete(key)));
+        await txDone(db, [JOBS], (tx) => request(tx.objectStore(JOBS).delete(key)));
       } finally {
         db.close();
       }
@@ -55,12 +68,13 @@ export class PostStore {
     return this.lock(async () => {
       const db = await openDb(this.factory, this.dbName);
       try {
-        return await txDone(db, async (jobs) => {
+        return await txDone(db, [JOBS], async (tx) => {
+          const jobs = tx.objectStore(JOBS);
           const existing = await request<PostJob | undefined>(jobs.get(job.key));
           if (existing && existing.status === "waiting") return existing;
           const next: PostJob = existing && existing.status === "failed"
-            ? { ...existing, status: "waiting", failReason: "", claimedAt: null }
-            : { ...job, status: "waiting", failReason: "", claimedAt: null };
+            ? { ...existing, status: "waiting", failReason: "", claimedAt: null, claimId: null }
+            : { ...job, status: "waiting", failReason: "", claimedAt: null, claimId: null };
           await request(jobs.put(next));
           return next;
         });
@@ -71,20 +85,59 @@ export class PostStore {
   }
 
   /**
-   * Take the job for this flush. One readwrite transaction reads claimedAt and writes it,
-   * so two stores cannot both win. A claim younger than the lease is left alone.
+   * Take the job for this flush. One readwrite transaction reads the lease and writes it,
+   * so two stores cannot both win. A lease held by this service worker and younger than
+   * two minutes is left alone. A lease from any other worker id is already dead.
    */
-  claim(key: string, now: number, leaseMs = CLAIM_LEASE_MS): Promise<PostJob | null> {
+  claim(key: string, now: number, leaseMs = CLAIM_LEASE_MS, ownerId = FLUSH_INSTANCE_ID): Promise<PostJob | null> {
     return this.lock(async () => {
       const db = await openDb(this.factory, this.dbName);
       try {
-        return await txDone(db, async (jobs) => {
+        return await txDone(db, [JOBS], async (tx) => {
+          const jobs = tx.objectStore(JOBS);
           const job = await request<PostJob | undefined>(jobs.get(key));
           if (!job || job.status !== "waiting") return null;
-          if (typeof job.claimedAt === "number" && now - job.claimedAt < leaseMs) return null;
-          const claimed = { ...job, claimedAt: now };
+          if (leaseHeld(job, now, leaseMs, ownerId)) return null;
+          const claimed = { ...job, claimedAt: now, claimId: ownerId };
           await request(jobs.put(claimed));
           return claimed;
+        });
+      } finally {
+        db.close();
+      }
+    });
+  }
+
+  /** Remember how a job ended, then delete it. Settle reads this instead of treating a missing job as posted. */
+  complete(key: string, outcome: JobEnd["outcome"], at: number | null, now = Date.now()): Promise<void> {
+    return this.lock(async () => {
+      const db = await openDb(this.factory, this.dbName);
+      try {
+        await txDone(db, [JOBS, ENDS], async (tx) => {
+          const jobs = tx.objectStore(JOBS);
+          const ends = tx.objectStore(ENDS);
+          const prior = await request<JobEnd | undefined>(ends.get(key));
+          if (!prior || prior.until <= now || outcome === "sent" || prior.outcome !== "sent") {
+            const end: JobEnd = { key, outcome, at: outcome === "sent" ? at : null, until: now + TERMINAL_TTL_MS };
+            await request(ends.put(end));
+          }
+          await request(jobs.delete(key));
+        });
+      } finally {
+        db.close();
+      }
+    });
+  }
+
+  endOf(key: string, now = Date.now()): Promise<JobEnd | null> {
+    return this.lock(async () => {
+      const db = await openDb(this.factory, this.dbName);
+      try {
+        return await txDone(db, [ENDS], async (tx) => {
+          const ends = tx.objectStore(ENDS);
+          const row = await request<JobEnd | undefined>(ends.get(key));
+          if (!row || row.until <= now) return null;
+          return row;
         });
       } finally {
         db.close();
@@ -104,7 +157,7 @@ export class PostStore {
   private async readAll(): Promise<PostJob[]> {
     const db = await openDb(this.factory, this.dbName);
     try {
-      return await txDone(db, (jobs) => request<PostJob[]>(jobs.getAll()));
+      return await txDone(db, [JOBS], (tx) => request<PostJob[]>(tx.objectStore(JOBS).getAll()));
     } finally {
       db.close();
     }
@@ -117,6 +170,7 @@ function openDb(factory: IDBFactory, name: string): Promise<IDBDatabase> {
     req.onupgradeneeded = () => {
       const db = req.result;
       if (!db.objectStoreNames.contains(JOBS)) db.createObjectStore(JOBS, { keyPath: "key" });
+      if (!db.objectStoreNames.contains(ENDS)) db.createObjectStore(ENDS, { keyPath: "key" });
     };
     req.onsuccess = () => resolve(req.result);
     req.onerror = () => reject(req.error ?? new Error("posts-open"));
@@ -130,14 +184,18 @@ function request<T>(idb: IDBRequest<T>): Promise<T> {
   });
 }
 
-function txDone<T>(db: IDBDatabase, fn: (jobs: IDBObjectStore) => Promise<T>): Promise<T> {
+function leaseHeld(job: PostJob, now: number, leaseMs: number, ownerId: string): boolean {
+  return job.claimId === ownerId && typeof job.claimedAt === "number" && now - job.claimedAt < leaseMs;
+}
+
+function txDone<T>(db: IDBDatabase, stores: string[], fn: (tx: IDBTransaction) => Promise<T>): Promise<T> {
   return new Promise((resolve, reject) => {
-    const tx = db.transaction([JOBS], "readwrite");
+    const tx = db.transaction(stores, "readwrite");
     let value: T;
     let settled = false;
     let completed = false;
     const fail = (error: unknown) => reject(error);
-    fn(tx.objectStore(JOBS)).then(
+    fn(tx).then(
       (next) => {
         value = next;
         settled = true;

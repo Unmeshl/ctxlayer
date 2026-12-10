@@ -8,6 +8,22 @@ export interface Hit {
 }
 
 const TAIL = "RAW_TAIL_DO_NOT_UPLOAD_9f3c";
+let hasNewGate: Promise<void> | null = null;
+
+/** Hold the next has-new so a test can look at the page while Save and test is in flight. */
+export function holdNextHasNew(): { release: () => void } {
+  let release: () => void = () => undefined;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  hasNewGate = gate;
+  return {
+    release: () => {
+      if (hasNewGate === gate) hasNewGate = null;
+      release();
+    },
+  };
+}
 const assistant = `${"A".repeat(180)}${TAIL}`;
 
 export function assistantText(): string {
@@ -54,7 +70,7 @@ function onApi(req: IncomingMessage, res: ServerResponse, hits: Hit[]): void {
     res.end(chatPage());
     return;
   }
-  readBody(req).then((body) => {
+  readBody(req).then(async (body) => {
     hits.push({ url, method: req.method ?? "GET", body, authorization: req.headers.authorization ?? "" });
     if (!req.headers.authorization?.startsWith("Bearer ")) {
       res.writeHead(401, { "content-type": "application/json" });
@@ -70,6 +86,9 @@ function onApi(req: IncomingMessage, res: ServerResponse, hits: Hit[]): void {
       return;
     }
     if (url.startsWith("/v1/has-new")) {
+      const gate = hasNewGate;
+      hasNewGate = null;
+      if (gate) await gate;
       send(res, { count: 1, agent: "ada" });
       return;
     }

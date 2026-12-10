@@ -29,6 +29,8 @@ export interface PostJob {
   failReason: FailReason;
   /** Set inside the claim transaction. A lease younger than 2 minutes belongs to an in-flight flush. */
   claimedAt: number | null;
+  /** Service worker that holds the lease. A different id means that worker is gone. */
+  claimId: string | null;
   /** When ingest returned 200. Already posted shows this, not the queue time. */
   sentAt: number | null;
 }
@@ -55,7 +57,7 @@ export interface PostStepDeps {
   pointer: (job: PostJob) => Promise<RawPointer>;
   ingest: (job: PostJob) => Promise<void>;
   put: (job: PostJob) => Promise<void>;
-  remove: (key: string) => Promise<void>;
+  remove: (key: string, sentAt?: number | null) => Promise<void>;
 }
 
 /** Run the next unfinished steps. A network failure stops here. 401 and 403 mark the job failed and do not retry. */
@@ -86,8 +88,9 @@ export async function stepPost(job: PostJob, deps: PostStepDeps): Promise<StepOu
     }
     if (current.phase === "ingest" && current.pointer) {
       await deps.ingest(current);
-      const sent = { ...current, sentAt: Date.now(), claimedAt: null };
-      await deps.remove(current.key);
+      const sentAt = Date.now();
+      const sent = { ...current, sentAt, claimedAt: null, claimId: null };
+      await deps.remove(current.key, sentAt);
       return { type: "done", job: sent };
     }
     return { type: "waiting", job: current };

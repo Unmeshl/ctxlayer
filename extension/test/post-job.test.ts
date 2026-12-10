@@ -32,6 +32,7 @@ function job(over: Partial<PostJob> = {}): PostJob {
     status: "waiting",
     failReason: "",
     claimedAt: null,
+    claimId: null,
     sentAt: null,
     ...over,
   };

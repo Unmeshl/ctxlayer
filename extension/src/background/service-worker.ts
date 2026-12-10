@@ -168,7 +168,7 @@ async function getPopup(url: string): Promise<Record<string, unknown>> {
     rooms,
     agent: settings.agent,
     host,
-    updatedLabel: settings.lastUpdatedAt ? formatClock(new Date(settings.lastUpdatedAt)) : "",
+    updatedLabel: settings.checkedAt ? formatClock(new Date(settings.checkedAt)) : "",
     lastConnectedLabel: settings.lastConnectedAt ? formatClock(new Date(settings.lastConnectedAt)) : "",
     previewText,
     waitingCount: waitingPosts.length,
@@ -288,9 +288,10 @@ async function confirmPost(message: Record<string, unknown>): Promise<Record<str
       { api: api(settings), raw: rawStore(settings), posts: posts() },
     );
     if (result.kind === "posted") {
-      await rememberPost(message, raw, externalId, result.at ?? Date.now());
+      if (result.at != null) await rememberPost(message, raw, externalId, result.at);
       return { kind: "posted", ok: true, duplicate: result.duplicate };
     }
+    if (result.kind === "canceled") return { kind: "canceled", ok: false };
     return { kind: result.kind, ok: false, reason: result.kind === "failed" ? result.reason : "" };
   } catch (error) {
     return { ok: false, error: publicError(error) };
@@ -579,7 +580,7 @@ async function flushAllOnce(settings: Settings): Promise<void> {
 }
 
 async function cancelPost(key: string): Promise<{ ok: boolean }> {
-  await posts().remove(key);
+  await posts().complete(key, "canceled", null);
   return { ok: true };
 }
 
@@ -594,7 +595,7 @@ async function retryPost(key: string): Promise<Record<string, unknown>> {
   const report = await flushPostJobs(settings, { api: api(settings), raw: rawStore(settings), posts: store });
   const result = await settleReportedPost(key, report, store);
   if (result.kind === "posted") {
-    await rememberPost({ site: job.site, path: job.path, index: job.index, generation: 0 }, job.raw, job.externalId, result.at ?? Date.now());
+    if (result.at != null) await rememberPost({ site: job.site, path: job.path, index: job.index, generation: 0 }, job.raw, job.externalId, result.at);
     return { kind: "posted", ok: true };
   }
   if (result.kind === "failed") return { kind: "failed", ok: false, reason: result.reason };
