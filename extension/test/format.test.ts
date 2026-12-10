@@ -1,0 +1,81 @@
+import { describe, expect, it } from "vitest";
+import { formatInsert } from "../src/domain/format";
+import { messageExternalId, shouldAutoPreview } from "../src/domain/external-id";
+import { hashBodies } from "../src/raw/hash";
+import { createHash } from "node:crypto";
+import { DEFAULT_SETTINGS } from "../src/shared/settings";
+import { placeComposerPill } from "../src/domain/anchor";
+
+describe("room context text", () => {
+  it("keeps the summary and the newest messages inside the cap", () => {
+    const messages = Array.from({ length: 6 }, (_, i) => ({
+      id: i + 1,
+      author: `p${i}`,
+      body: `message ${i} `.repeat(40),
+      when: "11:52",
+    }));
+    const draft = formatInsert({
+      room: "product-room",
+      timeLabel: "12:04 PM",
+      summary: "Launch checklist is 6 of 9 done.",
+      messages,
+      cap: 2000,
+    });
+    expect(draft.empty).toBe(false);
+    expect(draft.trimmed).toBe(true);
+    expect(draft.text.length).toBeLessThanOrEqual(2000);
+    expect(draft.text.startsWith("[Room context · product-room · 12:04 PM]\nSummary: Launch checklist is 6 of 9 done.")).toBe(true);
+    expect(draft.text.endsWith("[End room context]")).toBe(true);
+    expect(draft.text).toContain("message 5");
+    expect(draft.text).not.toContain("message 0 ");
+  });
+
+  it("is empty when the room has nothing", () => {
+    const draft = formatInsert({ room: "product-room", timeLabel: "12:04 PM", summary: "", messages: [], cap: 2000 });
+    expect(draft.empty).toBe(true);
+    expect(draft.text).toBe("");
+  });
+});
+
+describe("external id", () => {
+  it("is stable for the same message and changes for post again", async () => {
+    const first = await messageExternalId({ site: "claude", path: "/chat/1", index: 2, text: "hello" });
+    const retry = await messageExternalId({ site: "claude", path: "/chat/1", index: 2, text: "hello" });
+    const again = await messageExternalId({ site: "claude", path: "/chat/1", index: 2, text: "hello", generation: 1 });
+    expect(first).toBe(retry);
+    expect(again).not.toBe(first);
+  });
+
+  it("does not auto-preview unless the switch is on", () => {
+    expect(DEFAULT_SETTINGS.autoSave).toBe(false);
+    expect(shouldAutoPreview(false, "assistant", false)).toBe(false);
+    expect(shouldAutoPreview(true, "assistant", false)).toBe(true);
+    expect(shouldAutoPreview(true, "user", false)).toBe(false);
+    expect(shouldAutoPreview(true, "assistant", true)).toBe(false);
+  });
+});
+
+describe("pointer hash", () => {
+  it("hashes uint64_be length plus utf8 bytes in order", async () => {
+    const bodies = ["a", "bb"];
+    const parts = bodies.map((body) => {
+      const utf8 = Buffer.from(body);
+      const len = Buffer.alloc(8);
+      len.writeBigUInt64BE(BigInt(utf8.length));
+      return Buffer.concat([len, utf8]);
+    });
+    const expected = createHash("sha256").update(Buffer.concat(parts)).digest("hex");
+    expect(await hashBodies(bodies)).toBe(expected);
+  });
+});
+
+describe("composer pill placement", () => {
+  it("sits 8px above the box and falls back after one overlap", () => {
+    const box = { top: 200, left: 40, right: 400, bottom: 280, width: 360, height: 80 };
+    const clear = placeComposerPill(box, () => false);
+    expect(clear).toEqual({ mode: "anchor", top: 164, left: 40, height: 28 });
+    const blocked = placeComposerPill(box, () => true);
+    expect(blocked.mode).toBe("fallback");
+    expect(placeComposerPill(null, () => false).mode).toBe("fallback");
+  });
+});

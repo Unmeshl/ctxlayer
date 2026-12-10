@@ -1,0 +1,200 @@
+import type { SiteSelectors, Turn } from "../shared/types";
+
+export interface ChatMessage {
+  role: "user" | "assistant";
+  text: string;
+  index: number;
+  order: number;
+  block: HTMLElement;
+  actionRow: HTMLElement | null;
+}
+
+export function queryFirst(root: ParentNode, selectors: string[]): Element | null {
+  for (const selector of selectors) {
+    if (!selector.trim()) continue;
+    const found = root.querySelector(selector);
+    if (found) return found;
+  }
+  return null;
+}
+
+export function queryAll(root: ParentNode, selectors: string[]): Element[] {
+  const seen = new Set<Element>();
+  const out: Element[] = [];
+  for (const selector of selectors) {
+    if (!selector.trim()) continue;
+    root.querySelectorAll(selector).forEach((el) => {
+      if (!seen.has(el)) {
+        seen.add(el);
+        out.push(el);
+      }
+    });
+  }
+  return out;
+}
+
+export function readMessages(doc: Document, selectors: SiteSelectors): ChatMessage[] {
+  const users = queryAll(doc, selectors.userMessage).map((el) => toMessage(el, "user", selectors));
+  const assistants = queryAll(doc, selectors.assistantMessage).map((el) => toMessage(el, "assistant", selectors));
+  return [...users, ...assistants]
+    .filter((m) => m.text)
+    .sort((a, b) => a.order - b.order)
+    .map((m, index) => ({ ...m, index }));
+}
+
+export function latestTurns(doc: Document, selectors: SiteSelectors): { user: Turn | null; assistant: Turn | null; turns: Turn[] } {
+  const messages = readMessages(doc, selectors);
+  const user = [...messages].reverse().find((m) => m.role === "user") ?? null;
+  const assistant = [...messages].reverse().find((m) => m.role === "assistant") ?? null;
+  const turns = [user, assistant]
+    .filter((m): m is ChatMessage => m != null)
+    .sort((a, b) => a.order - b.order)
+    .map(toTurn);
+  return { user: user ? toTurn(user) : null, assistant: assistant ? toTurn(assistant) : null, turns };
+}
+
+export function findComposer(doc: Document, selectors: SiteSelectors): HTMLElement | null {
+  const el = queryFirst(doc, selectors.composer);
+  return isHtml(el) ? el : null;
+}
+
+export function findComposerBox(composer: HTMLElement, selectors: SiteSelectors): HTMLElement {
+  let el: HTMLElement | null = composer;
+  while (el) {
+    const current: HTMLElement = el;
+    if (selectors.composerBox.some((selector) => selector && current.matches(selector))) return current;
+    el = current.parentElement;
+  }
+  return composer;
+}
+
+function toMessage(el: Element, role: ChatMessage["role"], selectors: SiteSelectors): ChatMessage {
+  const block = isHtml(el) ? el : el.parentElement!;
+  const text = messageText(block, selectors);
+  const row = queryFirst(block, selectors.actionRow);
+  return {
+    role,
+    text,
+    index: 0,
+    order: elementOrder(block),
+    block,
+    actionRow: isHtml(row) ? row : null,
+  };
+}
+
+function isHtml(el: Element | null): el is HTMLElement {
+  return !!el && el.nodeType === 1;
+}
+
+function isTextControl(el: HTMLElement): el is HTMLTextAreaElement | HTMLInputElement {
+  return el.tagName === "TEXTAREA" || el.tagName === "INPUT";
+}
+
+function toTurn(m: ChatMessage): Turn {
+  return { role: m.role, text: m.text, extId: `${m.role}:${m.index}:${fnv(m.text)}`, order: m.order, index: m.index };
+}
+
+function messageText(block: HTMLElement, selectors: SiteSelectors): string {
+  const inner = queryFirst(block, selectors.messageText);
+  const source = inner && inner !== block ? inner : block;
+  const clone = source.cloneNode(true) as HTMLElement;
+  if (clone instanceof HTMLElement) {
+    clone.querySelectorAll(selectors.actionRow.join(",")).forEach((node) => node.remove());
+    clone.querySelectorAll("[data-ctxlayer-host]").forEach((node) => node.remove());
+  }
+  return (clone.textContent ?? "").replace(/\s+/g, " ").trim();
+}
+
+function elementOrder(el: Element): number {
+  const all = el.ownerDocument.getElementsByTagName("*");
+  for (let i = 0; i < all.length; i++) if (all[i] === el) return i;
+  return 0;
+}
+
+function fnv(text: string): string {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < text.length; i++) {
+    h ^= text.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return (h >>> 0).toString(16);
+}
+
+const BLOCK_RE = /\[Room context · [\s\S]*?\[End room context\]\n?/;
+
+export function insertAtCaret(composer: HTMLElement, text: string): void {
+  const block = text.endsWith("\n") ? text : `${text}\n`;
+  if (isTextControl(composer)) {
+    const value = composer.value;
+    const start = composer.selectionStart ?? value.length;
+    const before = value.slice(0, start);
+    const after = value.slice(start);
+    const prefix = before.trim() ? (before.endsWith("\n\n") ? "" : before.endsWith("\n") ? "\n" : "\n\n") : "";
+    const next = before + prefix + block + after;
+    composer.value = next;
+    const caret = (before + prefix + block).length;
+    composer.selectionStart = caret;
+    composer.selectionEnd = caret;
+    composer.focus();
+    composer.dispatchEvent(new Event("input", { bubbles: true }));
+    return;
+  }
+  composer.focus();
+  const current = composer.textContent ?? "";
+  const sel = composer.ownerDocument.getSelection();
+  let caretNode: Node = composer;
+  let caretOffset = composer.childNodes.length;
+  if (sel && sel.rangeCount && composer.contains(sel.anchorNode)) {
+    caretNode = sel.anchorNode!;
+    caretOffset = sel.anchorOffset;
+  }
+  const before = textBefore(composer, caretNode, caretOffset);
+  const prefix = before.trim() ? "\n\n" : "";
+  const node = composer.ownerDocument.createTextNode(prefix + block);
+  if (caretNode === composer) {
+    const ref = composer.childNodes[caretOffset] ?? null;
+    composer.insertBefore(node, ref);
+  } else if (caretNode instanceof Text) {
+    const rest = caretNode.splitText(caretOffset);
+    caretNode.parentNode?.insertBefore(node, rest);
+  } else {
+    composer.append(node);
+  }
+  const range = composer.ownerDocument.createRange();
+  range.setStart(node, node.textContent?.length ?? 0);
+  range.collapse(true);
+  sel?.removeAllRanges();
+  sel?.addRange(range);
+  composer.dispatchEvent(new InputEvent("input", { bubbles: true }));
+  void current;
+}
+
+export function undoInsert(composer: HTMLElement, text: string): "removed" | "edited" {
+  const block = text.endsWith("\n") ? text : `${text}\n`;
+  if (isTextControl(composer)) {
+    const value = composer.value;
+    const at = value.indexOf(block.trimEnd());
+    if (at < 0) return "edited";
+    const end = at + block.trimEnd().length;
+    const lead = value.slice(Math.max(0, at - 2), at) === "\n\n" ? 2 : value.slice(Math.max(0, at - 1), at) === "\n" ? 1 : 0;
+    composer.value = value.slice(0, at - lead) + value.slice(end);
+    composer.dispatchEvent(new Event("input", { bubbles: true }));
+    return "removed";
+  }
+  const value = composer.textContent ?? "";
+  const needle = block.trimEnd();
+  if (!value.includes(needle)) return "edited";
+  composer.textContent = value.replace(needle, "").replace(/\n\n\n/g, "\n\n");
+  composer.dispatchEvent(new InputEvent("input", { bubbles: true }));
+  return "removed";
+}
+
+function textBefore(root: HTMLElement, node: Node, offset: number): string {
+  if (node === root) {
+    return [...root.childNodes].slice(0, offset).map((n) => n.textContent ?? "").join("");
+  }
+  if (node instanceof Text) return (node.textContent ?? "").slice(0, offset);
+  return "";
+}
+
+export { BLOCK_RE };

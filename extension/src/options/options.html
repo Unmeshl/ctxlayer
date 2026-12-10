@@ -1,0 +1,141 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>ctxlayer</title>
+  <link rel="stylesheet" href="ui.css">
+</head>
+<body class="opt-page">
+  <div class="opt">
+    <div class="top">
+      <div>
+        <h1>ctxlayer for Chrome</h1>
+        <p class="help" style="margin:0">Bring your shared room into web chats. You stay in control of what goes in and out.</p>
+      </div>
+      <span class="saved" id="saved" role="status"></span>
+    </div>
+
+    <section aria-labelledby="h-acct" id="account">
+      <h2 id="h-acct">Account</h2>
+      <p class="help">Sign in once. You approve access on the ctxlayer page.</p>
+      <div id="signed-out">
+        <div class="banner err" role="alert" id="signed-out-banner"><b>You’re signed out</b>Sign in to read and post in your room.</div>
+        <div id="sign-in-error" class="banner err" role="alert" hidden><b>Can’t reach ctxlayer</b>Your settings are unchanged.</div>
+        <div style="margin-top:12px"><button class="btn primary" id="sign-in" type="button">Sign in with ctxlayer</button></div>
+        <details style="margin-top:10px">
+          <summary>Pair with a key instead</summary>
+          <div class="field"><label for="k">Key</label><input id="k" type="password" autocomplete="off" placeholder="Paste key"></div>
+          <button class="btn small" id="pair" type="button">Pair</button>
+          <p class="help" style="margin-top:8px">The key stays in this browser. It is never shown again after pairing.</p>
+        </details>
+      </div>
+      <div id="signed-in" hidden>
+        <div class="line">
+          <div class="t"><b id="signed-name">Signed in</b><small id="signed-note"></small></div>
+          <button class="btn small" id="sign-out" type="button">Sign out</button>
+        </div>
+        <div class="line">
+          <div class="t"><b>Key</b><small>Saved on this device only. Not shown.</small></div>
+          <button class="btn small danger" id="remove-key" type="button">Remove key</button>
+        </div>
+      </div>
+    </section>
+
+    <section id="room">
+      <h2>Room</h2>
+      <div id="room-signed-out"><p class="help">Sign in to choose a room.</p></div>
+      <div id="room-loading" hidden><div class="skel" style="height:40px;border-radius:12px;width:60%"></div></div>
+      <div id="room-error" hidden>
+        <div class="banner err" role="alert"><b>Can’t load your rooms</b>Can’t reach ctxlayer. Your settings are unchanged.</div>
+        <div style="margin-top:10px"><button class="btn small" id="rooms-retry" type="button">Try again</button></div>
+      </div>
+      <div id="room-empty" hidden>
+        <div class="banner warn"><b>No rooms yet</b>Create or join a room in the ctxlayer app, then come back here.</div>
+        <div style="margin-top:10px"><button class="btn small" id="open-app" type="button">Open ctxlayer app</button> <button class="btn small" id="rooms-refresh" type="button">Refresh</button></div>
+      </div>
+      <div id="room-ready" hidden>
+        <div class="field" style="max-width:360px">
+          <label for="room-select">Room used on all three sites</label>
+          <select id="room-select" class="sel"></select>
+        </div>
+      </div>
+    </section>
+
+    <section id="sites">
+      <h2>Sites</h2>
+      <p class="help">The extension only runs on sites you switch on. Chrome will ask you to allow ctxlayer on this site.</p>
+      <div class="line">
+        <div class="t"><b>claude.ai</b><small id="claude-status"></small></div>
+        <button class="sw" id="claude" type="button" role="switch" aria-checked="false" aria-label="ctxlayer on claude.ai"></button>
+      </div>
+      <div class="line">
+        <div class="t"><b>chatgpt.com</b><small id="chatgpt-status"></small></div>
+        <button class="sw" id="chatgpt" type="button" role="switch" aria-checked="false" aria-label="ctxlayer on chatgpt.com"></button>
+      </div>
+      <div class="line">
+        <div class="t"><b>grok.com</b><small id="grok-status"></small></div>
+        <button class="sw" id="grok" type="button" role="switch" aria-checked="false" aria-label="ctxlayer on grok.com"></button>
+      </div>
+    </section>
+
+    <section>
+      <h2>Room context</h2>
+      <div class="field" style="max-width:360px">
+        <label for="cap">Most text inserted at once</label>
+        <select id="cap" class="sel">
+          <option value="1000">1,000 characters</option>
+          <option value="2000">2,000 characters (about 500 words)</option>
+          <option value="4000">4,000 characters</option>
+        </select>
+      </div>
+      <p class="help">You always see a preview first. Newest messages win when the room has more than this.</p>
+    </section>
+
+    <section>
+      <h2>Posting</h2>
+      <div class="line">
+        <div class="t"><b>Save a handoff after each answer</b><small id="auto-help">Off. When on, you still see a short preview before anything is posted.</small></div>
+        <button class="sw" id="autosave" type="button" role="switch" aria-checked="false" aria-label="Save a handoff after each answer"></button>
+      </div>
+    </section>
+
+    <section>
+      <h2>Privacy</h2>
+      <p class="help" style="margin-bottom:6px">What this extension does with your chats.</p>
+      <div class="two">
+        <div>
+          <b>Sent to ctxlayer</b>
+          <ul>
+            <li>Only the text you see in a preview, when you press Post.</li>
+            <li>Your sign-in key, to prove it’s you.</li>
+          </ul>
+        </div>
+        <div>
+          <b>Never sent</b>
+          <ul>
+            <li>Your prompts or the rest of the page.</li>
+            <li>Other tabs or your browsing history.</li>
+            <li>Anything you didn’t approve.</li>
+          </ul>
+        </div>
+      </div>
+      <div style="margin-top:12px;display:flex;gap:8px;flex-wrap:wrap">
+        <button class="btn small" id="privacy" type="button">Read the privacy policy</button>
+        <button class="btn small danger" id="remove-all" type="button">Remove all extension data</button>
+      </div>
+    </section>
+  </div>
+
+  <div class="modal" id="remove-modal" hidden>
+    <div class="pop" role="dialog" aria-labelledby="remove-title">
+      <div class="hd"><b id="remove-title">Remove all extension data</b></div>
+      <div class="bd">Remove the key, settings and posted history from this browser? This doesn’t delete anything in your room.</div>
+      <div class="ft">
+        <button class="btn small" id="remove-cancel" type="button">Cancel</button>
+        <button class="btn small danger" id="remove-confirm" type="button">Remove</button>
+      </div>
+    </div>
+  </div>
+  <script src="options.js"></script>
+</body>
+</html>

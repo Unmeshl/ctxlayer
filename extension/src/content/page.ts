@@ -1,0 +1,558 @@
+import css from "../ui/ui.css";
+import { checkIcon, layersIcon, upIcon } from "../ui/icons";
+import { findComposer, findComposerBox, insertAtCaret, readMessages, undoInsert, type ChatMessage } from "../adapters/read";
+import { placeComposerPill, themeFromBackground, type Box } from "../domain/anchor";
+import { shouldAutoPreview } from "../domain/external-id";
+import type { InsertDraft } from "../domain/format";
+import { POST_CAP } from "../shared/settings";
+import type { SiteId, SiteSelectors } from "../shared/types";
+
+interface PageStatus {
+  enabled: boolean;
+  room: string;
+  agent: string;
+  autoSave: boolean;
+  selectors?: SiteSelectors;
+}
+
+const seenAuto = new Set<string>();
+
+export function startPage(site: SiteId, base: SiteSelectors): void {
+  const flag = `__ctxlayer_${site}`;
+  const w = window as unknown as Record<string, boolean>;
+  if (w[flag]) return;
+  w[flag] = true;
+  let selectors = base;
+  let status: PageStatus = { enabled: false, room: "", agent: "", autoSave: false };
+  const hosts = new Map<string, HTMLElement>();
+
+  chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+    if (!message || typeof message !== "object") return;
+    if (message.type === "composer-check") {
+      sendResponse({ found: Boolean(findComposer(document, selectors)) });
+      return;
+    }
+    if (message.type === "disable") {
+      hosts.forEach((host) => host.remove());
+      hosts.clear();
+      status = { ...status, enabled: false };
+      sendResponse({ ok: true });
+      return;
+    }
+    if (message.type === "open-insert") {
+      const host = hosts.get("composer");
+      if (host?.shadowRoot) void openInsert(host.shadowRoot, selectors);
+      sendResponse({ ok: true });
+      return;
+    }
+    if (message.type === "open-selection" && typeof message.text === "string") {
+      void openSelection(site, status, message.text, hosts);
+      sendResponse({ ok: true });
+    }
+  });
+
+  void chrome.runtime.sendMessage({ type: "page-status", site }).then((next: PageStatus) => {
+    status = next ?? status;
+    if (next?.selectors) selectors = next.selectors;
+    if (!status.enabled) return;
+    const draw = () => mount(site, selectors, status, hosts);
+    draw();
+    const observer = new MutationObserver(() => schedule(draw));
+    observer.observe(document.documentElement, { childList: true, subtree: true });
+    window.addEventListener("resize", () => schedule(draw));
+    document.addEventListener("scroll", () => schedule(draw), true);
+  });
+}
+
+let scheduled = 0;
+function schedule(draw: () => void): void {
+  window.clearTimeout(scheduled);
+  scheduled = window.setTimeout(draw, 200);
+}
+
+function mount(site: SiteId, selectors: SiteSelectors, status: PageStatus, hosts: Map<string, HTMLElement>): void {
+  mountComposer(selectors, hosts);
+  const messages = readMessages(document, selectors);
+  const live = new Set<string>();
+  for (const message of messages) {
+    const key = `m${message.index}`;
+    live.add(key);
+    mountPost(site, status, message, hosts);
+    if (shouldAutoPreview(status.autoSave, message.role, seenAuto.has(messageKey(message)))) {
+      seenAuto.add(messageKey(message));
+      const host = hosts.get(key);
+      if (host?.shadowRoot) void openPost(host.shadowRoot, site, status, message, 0);
+    }
+  }
+  for (const [key, host] of hosts) {
+    if (key !== "composer" && key !== "selection" && !live.has(key)) {
+      host.remove();
+      hosts.delete(key);
+    }
+  }
+}
+
+function mountComposer(selectors: SiteSelectors, hosts: Map<string, HTMLElement>): void {
+  let host = hosts.get("composer");
+  if (!host) {
+    host = makeHost("composer");
+    hosts.set("composer", host);
+    const pill = button(host.shadowRoot!, "rc-pill", [layersIcon(), "Room context"], "Room context");
+    pill.addEventListener("click", () => void openInsert(host!.shadowRoot!, selectors));
+  }
+  const composer = findComposer(document, selectors);
+  const box = composer ? findComposerBox(composer, selectors) : null;
+  if (!box) {
+    host.className = "layer fallback";
+    document.body.append(host);
+    themeHost(host, null);
+    return;
+  }
+  if (host.previousElementSibling !== box) box.insertAdjacentElement("afterend", host);
+  const rect = box.getBoundingClientRect();
+  const place = placeComposerPill(toBox(rect), (pill) => cornersHitSite(pill, host!));
+  host.className = place.mode === "fallback" ? "layer fallback" : "layer";
+  if (place.mode === "fallback") document.body.append(host);
+  themeHost(host, box);
+}
+
+function mountPost(site: SiteId, status: PageStatus, message: ChatMessage, hosts: Map<string, HTMLElement>): void {
+  const key = `m${message.index}`;
+  let host = hosts.get(key);
+  if (!host) {
+    host = makeHost(key);
+    hosts.set(key, host);
+    const pill = button(host.shadowRoot!, "pbtn", [upIcon(), "Post to room"], `Post this message to ${status.room || "the room"}`);
+    pill.addEventListener("click", () => void openPost(host!.shadowRoot!, site, status, message, 0));
+  }
+  if (message.actionRow) {
+    host.className = "layer";
+    if (host.parentElement !== message.actionRow) message.actionRow.append(host);
+  } else {
+    host.className = "layer block";
+    if (host.previousElementSibling !== message.block) message.block.insertAdjacentElement("afterend", host);
+  }
+  themeHost(host, message.block);
+}
+
+async function openInsert(root: ShadowRoot, selectors: SiteSelectors): Promise<void> {
+  const pop = popover(root, "Room context");
+  pop.body.append(skeleton(), hintSpin("Getting the latest…"));
+  const cancel = smallButton("Cancel");
+  const insert = smallButton("Insert", true);
+  insert.disabled = true;
+  pop.footer.append(cancel, insert);
+  cancel.addEventListener("click", () => pop.close());
+  const result = (await chrome.runtime.sendMessage({ type: "preview-insert" })) as {
+    state: string;
+    room?: string;
+    cap?: number;
+    draft?: InsertDraft | null;
+  };
+  pop.body.replaceChildren();
+  pop.footer.replaceChildren();
+  const room = result.room || "";
+  pop.title.textContent = room ? `Room context · ${room}` : "Room context";
+  if (result.state === "signedout") {
+    pop.body.append(banner("err", "alert", "You’re signed out", "Sign in to read your room. Your prompt is untouched."));
+    pop.footer.append(smallButton("Close", false, () => pop.close()), smallButton("Sign in", true, () => void chrome.runtime.sendMessage({ type: "sign-in" })));
+    return;
+  }
+  if (result.state === "unreachable") {
+    pop.body.append(banner("err", "alert", "Can’t reach ctxlayer", "Your prompt is untouched. Check your connection and try again."));
+    pop.footer.append(
+      smallButton("Close", false, () => pop.close()),
+      smallButton("Try again", true, () => void openInsert(root, selectors)),
+    );
+    return;
+  }
+  if (!result.draft || result.draft.empty || result.state === "empty" || result.state === "no-room") {
+    pop.body.append(banner("", "", "Nothing to insert yet", `There are no messages in ${room}. Post one from a chat, or ask a teammate to.`));
+    const again = smallButton("Insert", true);
+    again.disabled = true;
+    pop.footer.append(smallButton("Close", false, () => pop.close()), again);
+    return;
+  }
+  const draft = result.draft;
+  const composer = findComposer(document, selectors);
+  if (!composer) {
+    pop.body.append(banner("warn", "alert", "Can’t find the prompt box", "This page may have changed. Copy the context and paste it yourself."));
+    pop.body.append(previewBox(draft));
+    pop.footer.append(
+      smallButton("Close", false, () => pop.close()),
+      smallButton("Copy", true, () => void navigator.clipboard.writeText(draft.text)),
+    );
+    return;
+  }
+  if (draft.trimmed) {
+    pop.body.append(
+      banner(
+        "warn",
+        "status",
+        "Trimmed to fit",
+        `Showing the newest ${(result.cap ?? 2000).toLocaleString("en-US")} of ${draft.total.toLocaleString("en-US")} characters. Older messages are left out.`,
+      ),
+    );
+  }
+  const box = previewBox(draft);
+  pop.body.append(box);
+  pop.body.append(hint("This exact text goes into your prompt box. You press send."));
+  const cap = result.cap ?? 2000;
+  const counter = document.createElement("span");
+  counter.className = "meta";
+  counter.textContent = `${draft.used.toLocaleString("en-US")} / ${cap.toLocaleString("en-US")} characters`;
+  const doInsert = smallButton("Insert", true, () => {
+    insertAtCaret(composer, draft.text);
+    pop.close();
+    toast(root, `Inserted ${draft.text.length} characters. Review, then send.`, () => {
+      const outcome = undoInsert(composer, draft.text);
+      if (outcome === "edited") toast(root, "Can’t undo, you’ve edited it.");
+    });
+    composer.focus();
+  });
+  pop.footer.append(counter, smallButton("Cancel", false, () => pop.close()), doInsert);
+  box.focus();
+  root.addEventListener("keydown", function onKey(event: Event) {
+    const key = event as KeyboardEvent;
+    if (key.key === "Escape") {
+      pop.close();
+      root.removeEventListener("keydown", onKey);
+    }
+    if (key.key === "Enter" && (key.ctrlKey || key.metaKey)) doInsert.click();
+  });
+}
+
+async function openPost(root: ShadowRoot, site: SiteId, status: PageStatus, message: ChatMessage, generation: number): Promise<void> {
+  const result = (await chrome.runtime.sendMessage({
+    type: "preview-post",
+    site,
+    path: location.pathname,
+    index: message.index,
+    role: message.role,
+    text: message.text,
+    generation,
+  })) as {
+    ok?: boolean;
+    state?: string;
+    prefill?: string;
+    externalId?: string;
+    agent?: string;
+    room?: string;
+    already?: { at: number } | null;
+  };
+  if (result.already && generation === 0) {
+    const pop = popover(root, "Already posted");
+    const when = new Date(result.already.at).toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" });
+    pop.body.append(banner("", "", `You posted this at ${when}`, `Posting again adds a second message to ${result.room}.`));
+    pop.footer.append(
+      smallButton("Close", false, () => pop.close()),
+      smallButton("Post again…", false, () => {
+        pop.close();
+        void openPost(root, site, status, message, generation + 1);
+      }),
+    );
+    return;
+  }
+  if (result.state === "signedout") {
+    const pop = popover(root, "Post to room");
+    pop.body.append(banner("err", "alert", "You’re signed out", "Sign in to post. Nothing was sent."));
+    pop.footer.append(smallButton("Close", false, () => pop.close()), smallButton("Sign in", true, () => void chrome.runtime.sendMessage({ type: "sign-in" })));
+    return;
+  }
+  const pop = popover(root, `Post to ${result.room || status.room}`);
+  const who = document.createElement("div");
+  who.className = "hint";
+  who.append("Posting as ", bold(result.agent || status.agent || "—"), " to ", bold(result.room || status.room || "—"), " · marked “via extension”");
+  const area = document.createElement("textarea");
+  area.className = "ta";
+  area.setAttribute("aria-label", "Text to post");
+  area.value = result.prefill ?? "";
+  const row = document.createElement("div");
+  row.className = "hint";
+  row.style.display = "flex";
+  row.style.justifyContent = "space-between";
+  const help = document.createElement("span");
+  help.textContent = "Edit it if you like. Only this text is sent.";
+  const count = document.createElement("span");
+  const refreshCount = () => {
+    const over = area.value.length > POST_CAP;
+    count.textContent = `${area.value.length.toLocaleString("en-US")} / ${POST_CAP.toLocaleString("en-US")}`;
+    count.className = over ? "hint danger" : "";
+    postBtn.disabled = over || area.value.trim().length === 0;
+  };
+  row.append(help, count);
+  pop.body.append(who, area, row);
+  const mac = /Mac|iPhone|iPad/.test(navigator.platform);
+  const keys = document.createElement("span");
+  keys.className = "meta";
+  keys.innerHTML = mac ? "<kbd>Cmd</kbd>+<kbd>Enter</kbd> to post" : "<kbd>Ctrl</kbd>+<kbd>Enter</kbd> to post";
+  const postBtn = smallButton("Post to room", true, () => void confirm());
+  pop.footer.append(keys, smallButton("Cancel", false, () => pop.close()), postBtn);
+  refreshCount();
+  area.focus();
+  area.addEventListener("input", refreshCount);
+  area.addEventListener("keydown", (event) => {
+    if (event.key === "Enter" && (event.ctrlKey || event.metaKey) && !postBtn.disabled) {
+      event.preventDefault();
+      void confirm();
+    }
+    if (event.key === "Escape") pop.close();
+  });
+
+  async function confirm(): Promise<void> {
+    const pill = root.querySelector(".pbtn");
+    if (pill) {
+      pill.setAttribute("disabled", "true");
+      pill.setAttribute("aria-busy", "true");
+      pill.classList.add("busy");
+      pill.replaceChildren(spin(), document.createTextNode("Posting…"));
+    }
+    const approved = area.value;
+    pop.close();
+    const sent = (await chrome.runtime.sendMessage({
+      type: "confirm-post",
+      site,
+      path: location.pathname,
+      index: message.index,
+      role: message.role,
+      raw: message.text,
+      approved,
+      externalId: result.externalId,
+      generation,
+    })) as { ok?: boolean; error?: string };
+    if (!sent?.ok) {
+      const again = popover(root, `Post to ${result.room || status.room}`);
+      again.body.append(banner("err", "alert", "Couldn’t post", "Can’t reach ctxlayer. Nothing was sent. Your text is kept."));
+      const kept = document.createElement("textarea");
+      kept.className = "ta";
+      kept.value = approved;
+      again.body.append(kept);
+      again.footer.append(
+        smallButton("Cancel", false, () => again.close()),
+        smallButton("Try again", true, () => {
+          area.value = kept.value;
+          again.close();
+          void confirm();
+        }),
+      );
+      if (pill) restorePill(pill, status);
+      return;
+    }
+    if (pill) {
+      const when = new Date().toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" });
+      pill.removeAttribute("disabled");
+      pill.classList.remove("busy");
+      pill.classList.add("done");
+      pill.replaceChildren(checkIcon(), document.createTextNode(`Posted ${when}`));
+    }
+    toast(root, `Posted to ${result.room || status.room}. It can’t be unposted from here.`);
+  }
+}
+
+async function openSelection(site: SiteId, status: PageStatus, text: string, hosts: Map<string, HTMLElement>): Promise<void> {
+  let host = hosts.get("selection");
+  if (!host) {
+    host = makeHost("selection");
+    host.className = "layer fallback";
+    document.body.append(host);
+    hosts.set("selection", host);
+  }
+  const message: ChatMessage = {
+    role: "user",
+    text,
+    index: -1,
+    order: 0,
+    block: host,
+    actionRow: null,
+  };
+  await openPost(host.shadowRoot!, site, status, message, 0);
+}
+
+function restorePill(pill: Element, status: PageStatus): void {
+  pill.removeAttribute("disabled");
+  pill.classList.remove("busy");
+  pill.replaceChildren(upIcon(), document.createTextNode("Post to room"));
+  pill.setAttribute("aria-label", `Post this message to ${status.room || "the room"}`);
+}
+
+function messageKey(message: ChatMessage): string {
+  return `${message.index}:${message.text.slice(0, 80)}`;
+}
+
+function makeHost(id: string): HTMLElement {
+  const host = document.createElement("span");
+  host.dataset.ctxlayerHost = id;
+  const root = host.attachShadow({ mode: "open" });
+  const style = document.createElement("style");
+  style.textContent = css;
+  root.append(style);
+  return host;
+}
+
+function themeHost(host: HTMLElement, box: HTMLElement | null): void {
+  if (!host.shadowRoot) return;
+  const color = box ? getComputedStyle(box).backgroundColor : "";
+  host.dataset.theme = themeFromBackground(color);
+}
+
+function button(root: ShadowRoot, className: string, kids: (Node | string)[], label: string): HTMLButtonElement {
+  const node = document.createElement("button");
+  node.type = "button";
+  node.className = className;
+  node.setAttribute("aria-haspopup", "dialog");
+  node.setAttribute("aria-expanded", "false");
+  node.setAttribute("aria-label", label);
+  for (const kid of kids) node.append(typeof kid === "string" ? document.createTextNode(kid) : kid);
+  root.append(node);
+  return node;
+}
+
+function popover(root: ShadowRoot, title: string): { body: HTMLElement; footer: HTMLElement; title: HTMLElement; close: () => void } {
+  root.querySelector(".pop")?.remove();
+  const pop = document.createElement("div");
+  pop.className = "pop";
+  pop.setAttribute("role", "dialog");
+  pop.setAttribute("aria-labelledby", "ctx-pop-title");
+  const hd = document.createElement("div");
+  hd.className = "hd";
+  const b = document.createElement("b");
+  b.id = "ctx-pop-title";
+  b.textContent = title;
+  const x = document.createElement("button");
+  x.type = "button";
+  x.className = "x";
+  x.setAttribute("aria-label", "Close");
+  x.textContent = "×";
+  hd.append(b, x);
+  const body = document.createElement("div");
+  body.className = "bd";
+  const footer = document.createElement("div");
+  footer.className = "ft";
+  pop.append(hd, body, footer);
+  root.append(pop);
+  const pill = root.querySelector("button");
+  pill?.setAttribute("aria-expanded", "true");
+  const close = () => {
+    pop.remove();
+    pill?.setAttribute("aria-expanded", "false");
+  };
+  x.addEventListener("click", close);
+  return { body, footer, title: b, close };
+}
+
+function previewBox(draft: InsertDraft): HTMLElement {
+  const box = document.createElement("div");
+  box.className = "pv";
+  box.tabIndex = 0;
+  box.setAttribute("aria-label", "Preview of text to insert");
+  const summary = document.createElement("span");
+  summary.className = "h";
+  summary.textContent = `Room summary · updated ${draft.timeLabel}`;
+  box.append(summary, document.createTextNode(draft.summary || ""));
+  const newest = document.createElement("span");
+  newest.className = "h";
+  newest.textContent = "Newest messages";
+  box.append(newest);
+  const lines = draft.messages.map((m) => `[${m.author}${m.when ? ` ${m.when}` : ""}] ${m.body}`).join("\n");
+  box.append(document.createTextNode(lines));
+  return box;
+}
+
+function banner(tone: string, role: string, title: string, body: string): HTMLElement {
+  const node = document.createElement("div");
+  node.className = `banner ${tone}`.trim();
+  if (role) node.setAttribute("role", role);
+  const b = document.createElement("b");
+  b.textContent = title;
+  node.append(b, document.createTextNode(body));
+  return node;
+}
+
+function hint(text: string): HTMLElement {
+  const node = document.createElement("div");
+  node.className = "hint";
+  node.textContent = text;
+  return node;
+}
+
+function hintSpin(text: string): HTMLElement {
+  const node = hint("");
+  node.append(spin(), document.createTextNode(` ${text}`));
+  return node;
+}
+
+function skeleton(): HTMLElement {
+  const wrap = document.createElement("div");
+  wrap.className = "pv";
+  wrap.setAttribute("aria-busy", "true");
+  for (const width of ["90%", "75%", "82%"]) {
+    const line = document.createElement("div");
+    line.className = "skel";
+    line.style.width = width;
+    line.style.margin = "6px 0";
+    wrap.append(line);
+  }
+  return wrap;
+}
+
+function spin(): HTMLElement {
+  const node = document.createElement("span");
+  node.className = "spin";
+  return node;
+}
+
+function smallButton(label: string, primary = false, onClick?: () => void): HTMLButtonElement {
+  const node = document.createElement("button");
+  node.type = "button";
+  node.className = primary ? "btn small primary" : "btn small";
+  node.textContent = label;
+  if (onClick) node.addEventListener("click", onClick);
+  return node;
+}
+
+function bold(text: string): HTMLElement {
+  const node = document.createElement("b");
+  node.style.color = "var(--text)";
+  node.textContent = text || "—";
+  return node;
+}
+
+function toast(root: ShadowRoot, text: string, undo?: () => void): void {
+  root.querySelector(".toast")?.remove();
+  const node = document.createElement("div");
+  node.className = "toast";
+  node.setAttribute("role", "status");
+  node.append(checkIcon(), document.createTextNode(` ${text} `));
+  if (undo) {
+    const link = document.createElement("button");
+    link.type = "button";
+    link.className = "link";
+    link.textContent = "Undo";
+    link.addEventListener("click", () => {
+      undo();
+      node.remove();
+    });
+    node.append(link);
+  }
+  root.append(node);
+  if (!undo) window.setTimeout(() => node.remove(), 8000);
+  else window.setTimeout(() => node.remove(), 8000);
+}
+
+function cornersHitSite(pill: { top: number; left: number; width: number; height: number }, host: HTMLElement): boolean {
+  const points = [
+    [pill.left + 1, pill.top + 1],
+    [pill.left + pill.width - 1, pill.top + 1],
+    [pill.left + 1, pill.top + pill.height - 1],
+    [pill.left + pill.width - 1, pill.top + pill.height - 1],
+  ];
+  return points.some(([x, y]) => {
+    const hit = document.elementFromPoint(x, y);
+    if (!hit || host.contains(hit) || hit === host) return false;
+    return hit instanceof HTMLButtonElement || hit instanceof HTMLAnchorElement || hit instanceof HTMLTextAreaElement || hit instanceof HTMLInputElement || hit.getAttribute("role") === "button";
+  });
+}
+
+function toBox(rect: DOMRect): Box {
+  return { top: rect.top, left: rect.left, right: rect.right, bottom: rect.bottom, width: rect.width, height: rect.height };
+}
