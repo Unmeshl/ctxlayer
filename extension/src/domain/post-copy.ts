@@ -29,6 +29,29 @@ export function postedToast(room: string): string {
   return `Posted to ${room}. It can’t be unposted from here.`;
 }
 
+/** Spec v1.5 §194. The time is the real posted time, in the same form as the example 12:07 PM. */
+export function alreadyPostedBody(room: string, when: string): string {
+  return `This text is already in ${room}, posted at ${when}. Post it again to add it as a new message.`;
+}
+
+/** Spec v1.5: Cancel lost the race. */
+export function tooLateToCancel(room: string): string {
+  return `Too late to cancel. It was already posted to ${room}.`;
+}
+
+/** Spec v1.5: a 409 save conflict. */
+export function conflictBody(room: string): string {
+  return `A different message with this id is already in ${room}, so this one wasn’t sent.`;
+}
+
+/** Spec v1.5 posting help. The same sentence in both switch positions. */
+export const AUTO_SAVE_HELP = "You still see a short preview before anything is posted.";
+
+/** A privacy or app link with no URL is not shown. */
+export function linkShown(url: string): boolean {
+  return url.trim().length > 0;
+}
+
 export function batchPostedToast(room: string, count: number): string {
   return `Posted to ${room}: ${count} that were waiting.`;
 }

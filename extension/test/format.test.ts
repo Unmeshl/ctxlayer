@@ -1,8 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { formatInsert } from "../src/domain/format";
-import { messageExternalId, stableMessageKey, shouldAutoPreview } from "../src/domain/external-id";
-import { messageRef, rememberJob, resolveMessageKey } from "../src/domain/message-ref";
-import { POST_COPY } from "../src/domain/post-copy";
+import { messageExternalId, normalizeMessageText, shouldAutoPreview, stableMessageKey } from "../src/domain/external-id";
+import { bindStoredMessage, messageRef, rememberJob, resolveMessageKey } from "../src/domain/message-ref";
+import { AUTO_SAVE_HELP, POST_COPY, alreadyPostedBody, conflictBody, linkShown, tooLateToCancel } from "../src/domain/post-copy";
 import { MOUNT_DEBOUNCE_MS, POST_STABLE_MS, nextPillTrack, postPillReady, reconcileFlushedPosts, settledThreadPillMs } from "../src/domain/post-ready";
 import { hashBodies } from "../src/raw/hash";
 import { createHash } from "node:crypto";
@@ -62,11 +62,20 @@ describe("external id", () => {
     const grown = await stableMessageKey({ site: "chatgpt", url: "https://chatgpt.com/c/other", text: "QA partial PLUS FINAL ANSWER", siteMessageId: "turn-1" });
     expect(grown).toBe(partial);
     expect(partial).toBe("chatgpt\u001fturn-1");
-    const first = await stableMessageKey({ site: "claude", url, text: "OK" });
-    const second = await stableMessageKey({ site: "claude", url, text: "OK" });
+    const first = await stableMessageKey({ site: "claude", url, text: "OK", role: "assistant" });
+    const second = await stableMessageKey({ site: "claude", url, text: "OK", role: "assistant" });
     expect(first).toBe(second);
-    expect(first.split("\u001f")).toHaveLength(3);
-    const different = await stableMessageKey({ site: "claude", url, text: "Nope" });
+    expect(first.split("\u001f")).toEqual(["claude", "/chat/abc12345", "assistant", expect.stringMatching(/^[0-9a-f]{64}$/)]);
+    const userYes = await stableMessageKey({ site: "claude", url, text: "yes", role: "user" });
+    const assistantYes = await stableMessageKey({ site: "claude", url, text: "yes", role: "assistant" });
+    expect(userYes.split("\u001f")[2]).toBe("user");
+    expect(assistantYes.split("\u001f")[2]).toBe("assistant");
+    expect(userYes).not.toBe(assistantYes);
+    expect(normalizeMessageText("a\nb\n\nc")).toBe("a\nb\n\nc");
+    expect(normalizeMessageText("a\nb\n\nc")).not.toBe(normalizeMessageText("a b c"));
+    expect(normalizeMessageText("a\n\n\nb")).toBe("a\n\n\nb");
+    expect(normalizeMessageText("a  b\tc")).toBe("a b c");
+    const different = await stableMessageKey({ site: "claude", url, text: "Nope", role: "assistant" });
     expect(different).not.toBe(first);
     expect(first.split("\u001f")[1]).toBe("/chat/abc12345");
     const settled = nextPillTrack(undefined, "done", 0);
@@ -99,6 +108,26 @@ describe("external id", () => {
     expect(posts[0]?.status).toBe("failed");
     expect(POST_COPY.failedPill).toBe("! Not posted");
     expect(POST_COPY.failedPill).not.toBe(POST_COPY.waitingPill);
+    expect(alreadyPostedBody("product-room", "12:07 PM")).toBe("This text is already in product-room, posted at 12:07 PM. Post it again to add it as a new message.");
+    expect(tooLateToCancel("product-room")).toBe("Too late to cancel. It was already posted to product-room.");
+    expect(conflictBody("product-room")).toBe("A different message with this id is already in product-room, so this one wasn’t sent.");
+    expect(AUTO_SAVE_HELP).toBe("You still see a short preview before anything is posted.");
+    expect(linkShown("")).toBe(false);
+    expect(linkShown("   ")).toBe(false);
+    expect(linkShown("https://example.test/privacy")).toBe(true);
+    const partialKey = await stableMessageKey({ site: "chatgpt", url: "https://chatgpt.com/c/abc", text: "partial", role: "assistant" });
+    const grownKey = await stableMessageKey({ site: "chatgpt", url: "https://chatgpt.com/c/abc", text: "partial plus more text", role: "assistant" });
+    const userKey = await stableMessageKey({ site: "chatgpt", url: "https://chatgpt.com/c/abc", text: "partial plus more text", role: "user" });
+    expect(grownKey).not.toBe(partialKey);
+    const stored = [
+      { messageKey: "older", jobId: "job-old", role: "assistant", path: "/c/abc", site: "chatgpt", text: "par", at: 5 },
+      { messageKey: partialKey, jobId: "job-1", role: "assistant", path: "/c/abc", site: "chatgpt", text: "partial", at: 10 },
+    ];
+    const fresh = bindStoredMessage({ contentKey: grownKey, site: "chatgpt", path: "/c/abc", role: "assistant", text: "partial plus more text", stored });
+    expect(fresh).toEqual({ messageKey: partialKey, jobId: "job-1" });
+    const reloaded = bindStoredMessage({ contentKey: grownKey, site: "chatgpt", path: "/c/abc", role: "assistant", text: "partial plus more text", stored });
+    expect(reloaded.jobId).toBe("job-1");
+    expect(bindStoredMessage({ contentKey: userKey, site: "chatgpt", path: "/c/abc", role: "user", text: "partial plus more text", stored }).messageKey).toBe(userKey);
   });
 
   it("does not auto-preview unless the switch is on", () => {

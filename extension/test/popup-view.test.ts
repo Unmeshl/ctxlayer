@@ -64,7 +64,11 @@ describe("options copy", () => {
     expect(html).toContain("Save a handoff after each answer");
     expect(html).toContain('id="autosave"');
     expect(html).toContain('aria-checked="false"');
-    expect(html).toContain("Off. When on, you still see a short preview before anything is posted.");
+    expect(html).toContain("You still see a short preview before anything is posted.");
+    expect(html).toContain('id="privacy" type="button" hidden');
+    expect(html).toContain('id="app" type="button" hidden');
+    expect(html).toContain("Open ctxlayer app");
+    expect(html).not.toContain("Off. When on, you still see a short preview before anything is posted.");
     expect(html).toContain("Only the text you see in a preview, when you press Post.");
     expect(html).toContain("Remove the key, settings and posted history from this browser? This doesn’t delete anything in your room.");
   });

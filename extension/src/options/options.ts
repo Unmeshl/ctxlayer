@@ -11,6 +11,7 @@ import {
   validateRoomName,
   normalizeRoomName,
 } from "../domain/rooms";
+import { AUTO_SAVE_HELP, linkShown } from "../domain/post-copy";
 import { describeSite, type SiteCheckState } from "../domain/sites";
 import type { SiteId } from "../shared/types";
 import { SITE_HOST } from "../shared/types";
@@ -113,7 +114,9 @@ function paint(p: OptionsPayload): void {
   const auto = $<HTMLButtonElement>("autosave");
   auto.setAttribute("aria-checked", String(p.autoSave));
   auto.disabled = !p.signedIn;
-  $("auto-help").textContent = "Off. When on, you still see a short preview before anything is posted.";
+  $("auto-help").textContent = AUTO_SAVE_HELP;
+  $<HTMLButtonElement>("privacy").hidden = !linkShown(links.privacyUrl);
+  $<HTMLButtonElement>("app").hidden = !linkShown(links.appUrl);
 }
 
 function wireRoom(): void {
@@ -319,7 +322,10 @@ function wire(): void {
   $("remove-key").addEventListener("click", () => void mutate({ type: "remove-key" }));
   $("rooms-retry").addEventListener("click", () => void mutate({ type: "refresh-rooms" }));
   $("privacy").addEventListener("click", () => {
-    if (links.privacyUrl) void chrome.tabs.create({ url: links.privacyUrl });
+    if (linkShown(links.privacyUrl)) void chrome.tabs.create({ url: links.privacyUrl });
+  });
+  $("app").addEventListener("click", () => {
+    if (linkShown(links.appUrl)) void chrome.tabs.create({ url: links.appUrl });
   });
   const url = $<HTMLInputElement>("server-url");
   const token = $<HTMLInputElement>("agent-token");

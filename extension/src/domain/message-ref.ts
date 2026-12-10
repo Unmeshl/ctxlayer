@@ -1,12 +1,18 @@
-import { isNewChatPath, stableMessageKey } from "./external-id";
+import { conversationIdFromUrl, isNewChatPath, normalizeMessageText, stableMessageKey } from "./external-id";
 
 /**
- * An id-less message is its normalized text inside this conversation.
- * Two copies of that text are one post: a duplicate carries nothing new for the room.
- * A site message id is the key by itself.
+ * Identity (spec v1.5) is site + conversation path + role + normalized text.
+ * There is no message index. Normalization trims the ends, collapses runs of
+ * spaces and tabs, and keeps every newline. A site message id is the key by itself.
  *
- * While an element still holds the job it queued or posted, that job wins over the
- * content key. A reply that grows keeps the job, and the job keeps the text from confirm.
+ * Known limit: editing a message's own text while it is queued orphans the
+ * original job. The edited text is a different message, and the original can
+ * only be canceled from the popup review.
+ *
+ * A fresh element with no record under its content key binds to the newest
+ * stored job in this conversation and role whose confirm-time text is a prefix
+ * of the current text. The binding is read from stored job data, so a re-render
+ * or a reload still finds it.
  */
 
 /** The key for one chat element. */
@@ -19,6 +25,18 @@ export interface MessagePeer {
   element: Element;
   text: string;
   siteMessageId?: string | null;
+  role?: string;
+}
+
+/** A queued job or a posted/terminal record the page can bind a fresh element to. */
+export interface StoredMessage {
+  messageKey: string;
+  jobId: string;
+  role: string;
+  path: string;
+  site: string;
+  text: string;
+  at: number;
 }
 
 const last = new WeakMap<Element, MessageRef>();
@@ -41,21 +59,58 @@ export function endMessagePass(): void {
  */
 export async function messageRef(
   block: Element,
-  input: { site: string; url: string; siteMessageId: string | null; text: string; peers?: MessagePeer[] },
+  input: { site: string; url: string; siteMessageId: string | null; text: string; role?: string; peers?: MessagePeer[] },
 ): Promise<MessageRef> {
   const cached = pass?.get(block);
   if (cached) return cached;
   const peers = [...(input.peers ?? [])];
-  if (!peers.some((peer) => peer.element === block)) peers.push({ element: block, text: input.text, siteMessageId: input.siteMessageId });
+  if (!peers.some((peer) => peer.element === block)) {
+    peers.push({ element: block, text: input.text, siteMessageId: input.siteMessageId, role: input.role });
+  }
   for (const peer of peers) {
     if (pass?.has(peer.element)) continue;
     const siteId = peer.siteMessageId?.trim() || null;
-    const key = await stableMessageKey({ site: input.site, url: input.url, siteMessageId: siteId, text: peer.text });
+    const key = await stableMessageKey({
+      site: input.site,
+      url: input.url,
+      siteMessageId: siteId,
+      text: peer.text,
+      role: peer.role ?? input.role,
+    });
     const ref = { key, siteId };
     pass?.set(peer.element, ref);
     last.set(peer.element, ref);
   }
   return pass?.get(block) ?? last.get(block)!;
+}
+
+/**
+ * No record under the content key: bind the newest same-role job in this
+ * conversation whose confirm-time text is a prefix of the current text.
+ */
+export function bindStoredMessage(input: {
+  contentKey: string;
+  site: string;
+  path: string;
+  role: string;
+  text: string;
+  stored: StoredMessage[];
+}): { messageKey: string; jobId: string } {
+  const direct = input.stored.find((item) => item.messageKey === input.contentKey);
+  if (direct) return { messageKey: direct.messageKey, jobId: direct.jobId };
+  const current = normalizeMessageText(input.text);
+  const path = conversationIdFromUrl(input.path);
+  const matches = input.stored.filter((item) => {
+    if (item.site !== input.site || item.role !== input.role) return false;
+    if (conversationIdFromUrl(item.path) !== path) return false;
+    const prior = normalizeMessageText(item.text);
+    if (!prior) return false;
+    return current.startsWith(prior);
+  });
+  matches.sort((a, b) => b.at - a.at);
+  const best = matches[0];
+  if (!best) return { messageKey: input.contentKey, jobId: "" };
+  return { messageKey: best.messageKey, jobId: best.jobId };
 }
 
 export function readMessageRef(block: Element): MessageRef | null {

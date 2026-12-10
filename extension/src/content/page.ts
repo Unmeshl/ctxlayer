@@ -3,23 +3,26 @@ import { checkIcon, layersIcon, upIcon } from "../ui/icons";
 import { findComposer, findComposerBox, insertAtCaret, messageIsStreaming, messageOnBlock, readMessages, undoInsert, watchThread, type ChatMessage } from "../adapters/read";
 import { pillStyle, placeComposerPill, popoverPlacement, themeFromBackground, type Box } from "../domain/anchor";
 import { conversationIdFromUrl, isNewChatPath, shouldAutoPreview } from "../domain/external-id";
-import { beginMessagePass, endMessagePass, messageRef, readMessageRef, rekeyMessageRefs, rememberJob, resolveMessageKey, shiftConversationKey } from "../domain/message-ref";
+import { beginMessagePass, bindStoredMessage, endMessagePass, messageRef, readMessageRef, rekeyMessageRefs, rememberJob, resolveMessageKey, shiftConversationKey, type StoredMessage } from "../domain/message-ref";
 import { MOUNT_DEBOUNCE_MS, POST_STABLE_MS, clearPostingPill, nextPillTrack, postPillReady, previewWentStale, reconcileFlushedPosts, type PillTrack } from "../domain/post-ready";
 import type { InsertDraft } from "../domain/format";
-import { POST_COPY, batchPostedToast, postedToast, roomRejected, waitingBody, waitingToast } from "../domain/post-copy";
+import { POST_COPY, alreadyPostedBody, batchPostedToast, conflictBody, postedToast, roomRejected, tooLateToCancel, waitingBody, waitingToast } from "../domain/post-copy";
 import { formatClock } from "../domain/format";
 import { POST_CAP } from "../shared/settings";
 import type { SiteId, SiteSelectors } from "../shared/types";
 
 interface TrackedPost {
   messageKey?: string;
+  jobId?: string;
+  role?: string;
+  raw?: string;
   index: number;
   path: string;
   status: "waiting" | "failed" | "expired" | "posted";
   externalId: string;
   queuedAt: number;
   room: string;
-  failReason: "" | "rejected" | "forbidden";
+  failReason: "" | "rejected" | "forbidden" | "conflict";
   summary: string;
   postedAt?: number | null;
 }
@@ -185,10 +188,10 @@ async function mount(site: SiteId, selectors: SiteSelectors, status: PageStatus,
   const now = Date.now();
   let waitMs = 0;
   const lastAssistant = [...messages].reverse().find((message) => message.role === "assistant");
-  const peers = messages.map((message) => ({ element: message.block, text: message.text, siteMessageId: message.siteId }));
+  const peers = messages.map((message) => ({ element: message.block, text: message.text, siteMessageId: message.siteId, role: message.role }));
   beginMessagePass();
   if (peers[0]) {
-    await messageRef(peers[0].element, { site, url: location.href, siteMessageId: peers[0].siteMessageId ?? null, text: peers[0].text, peers });
+    await messageRef(peers[0].element, { site, url: location.href, siteMessageId: peers[0].siteMessageId ?? null, text: peers[0].text, role: peers[0].role, peers });
   }
   const rows = await Promise.all(messages.map(async (message) => {
     const key = pillKey(message);
@@ -198,8 +201,8 @@ async function mount(site: SiteId, selectors: SiteSelectors, status: PageStatus,
     const last = message.block === lastAssistant?.block;
     const ready = postPillReady(track, now, streaming, last);
     if (!ready) waitMs = Math.max(waitMs, Math.max(POST_STABLE_MS - (now - track.changedAt), 0));
-    const ref = await messageRef(message.block, { site, url: location.href, siteMessageId: message.siteId, text: message.text, peers });
-    return { message, messageKey: resolveMessageKey(message.block, ref.key, liveMessageKeys), pillKey: key, ready };
+    const resolved = await resolveBlockKey(site, status, message.block, message.siteId, message.text, message.role, peers);
+    return { message, messageKey: resolved.messageKey, jobId: resolved.jobId, pillKey: key, ready };
   }));
   endMessagePass();
   if (generation !== mountGeneration || epoch !== statusEpoch) return;
@@ -209,7 +212,7 @@ async function mount(site: SiteId, selectors: SiteSelectors, status: PageStatus,
   for (const row of rows) {
     if (!row.ready) continue;
     live.add(row.pillKey);
-    mountPost(site, status, row.message, row.messageKey, row.pillKey, hosts);
+    mountPost(site, status, row.message, row.messageKey, row.jobId, row.pillKey, hosts);
     if (shouldAutoPreview(status.autoSave, row.message.role, seenAuto.has(row.messageKey))) {
       seenAuto.add(row.messageKey);
       const host = hosts.get(row.pillKey);
@@ -256,8 +259,49 @@ function mountComposer(selectors: SiteSelectors, hosts: Map<string, HTMLElement>
   themeHost(host, box);
 }
 
-function mountPost(site: SiteId, status: PageStatus, message: ChatMessage, messageKey: string, key: string, hosts: Map<string, HTMLElement>): void {
+function storedMessages(site: string, status: PageStatus): StoredMessage[] {
+  return (status.posts ?? []).flatMap((post) => {
+    if (!post.messageKey) return [];
+    return [{
+      messageKey: post.messageKey,
+      jobId: post.jobId || post.externalId || "",
+      role: post.role || "",
+      path: post.path || "",
+      site,
+      text: post.raw || "",
+      at: post.postedAt || post.queuedAt || 0,
+    }];
+  });
+}
+
+async function resolveBlockKey(
+  site: string,
+  status: PageStatus,
+  block: Element,
+  siteMessageId: string | null,
+  text: string,
+  role: string,
+  peers: { element: Element; text: string; siteMessageId?: string | null; role?: string }[],
+): Promise<{ messageKey: string; jobId: string }> {
+  const ref = await messageRef(block, { site, url: location.href, siteMessageId, text, role, peers });
+  const bound = bindStoredMessage({
+    contentKey: ref.key,
+    site,
+    path: conversationIdFromUrl(location.href),
+    role,
+    text,
+    stored: storedMessages(site, status),
+  });
+  if (bound.messageKey !== ref.key) {
+    rememberJob(block, bound.messageKey);
+    liveMessageKeys.add(bound.messageKey);
+  }
+  return { messageKey: resolveMessageKey(block, ref.key, liveMessageKeys), jobId: bound.jobId };
+}
+
+function mountPost(site: SiteId, status: PageStatus, message: ChatMessage, messageKey: string, jobId: string, key: string, hosts: Map<string, HTMLElement>): void {
   let host = hosts.get(key);
+  const created = !host;
   if (!host) {
     host = makeHost(key);
     hosts.set(key, host);
@@ -275,6 +319,10 @@ function mountPost(site: SiteId, status: PageStatus, message: ChatMessage, messa
   if (pill) {
     if (tracked) paintTrackedPill(pill, tracked);
     else if (!pill.classList.contains("busy")) restorePill(pill, status);
+  }
+  if (created && tracked?.status === "waiting" && host.shadowRoot) {
+    const id = tracked.jobId || tracked.externalId || jobId;
+    if (id) showWaitingToast(host.shadowRoot, tracked.room || status.room, id);
   }
   if (message.actionRow) {
     host.className = "layer";
@@ -383,11 +431,10 @@ function currentKey(block: Element): string {
 
 async function openPost(root: ShadowRoot, site: SiteId, status: PageStatus, selectors: SiteSelectors, message: ChatMessage, generation: number): Promise<void> {
   const opened = currentMessage(selectors, message);
-  const peers = readMessages(document, selectors).map((item) => ({ element: item.block, text: item.text, siteMessageId: item.siteId }));
-  if (!peers.some((item) => item.element === opened.block)) peers.push({ element: opened.block, text: opened.text, siteMessageId: opened.siteId });
-  const ref = await messageRef(opened.block, { site, url: location.href, siteMessageId: opened.siteId, text: opened.text, peers });
-  const messageKey = resolveMessageKey(opened.block, ref.key, liveMessageKeys);
-  if (messageKey !== ref.key) rememberJob(opened.block, messageKey);
+  const peers = readMessages(document, selectors).map((item) => ({ element: item.block, text: item.text, siteMessageId: item.siteId, role: item.role }));
+  if (!peers.some((item) => item.element === opened.block)) peers.push({ element: opened.block, text: opened.text, siteMessageId: opened.siteId, role: opened.role });
+  const resolved = await resolveBlockKey(site, status, opened.block, opened.siteId, opened.text, opened.role, peers);
+  const messageKey = resolved.messageKey;
   const previewedText = opened.text;
   const result = (await chrome.runtime.sendMessage({
     type: "preview-post",
@@ -417,8 +464,9 @@ async function openPost(root: ShadowRoot, site: SiteId, status: PageStatus, sele
     openWaiting(root, result.room || status.room, opened.block, result.queuedAt ?? Date.now());
     return;
   }
-  if (result.state === "failed") {
-    openFailed(root, result.room || status.room, opened.block, result.failReason === "forbidden" || result.failReason === "conflict" ? result.failReason : "rejected");
+  if (generation === 0 && result.state === "failed") {
+    const reason = result.failReason === "forbidden" || result.failReason === "conflict" ? result.failReason : "rejected";
+    openFailed(root, result.room || status.room, opened.block, reason, reason === "conflict" ? () => void openPost(root, site, status, selectors, message, 1) : undefined);
     return;
   }
   if (result.state === "expired") {
@@ -427,8 +475,8 @@ async function openPost(root: ShadowRoot, site: SiteId, status: PageStatus, sele
   }
   if (result.already && generation === 0) {
     const pop = popover(root, "Already posted", "below");
-    const when = new Date(result.already.at).toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" });
-    pop.body.append(banner("", "", `You posted this at ${when}`, `Posting again adds a second message to ${result.room}.`));
+    const when = formatClock(new Date(result.already.at));
+    pop.body.append(hint(alreadyPostedBody(result.room || status.room, when)));
     pop.footer.append(
       smallButton("Close", false, () => pop.close()),
       smallButton("Post again…", false, () => {
@@ -520,7 +568,7 @@ async function openPost(root: ShadowRoot, site: SiteId, status: PageStatus, sele
         approved,
         again: generation > 0,
         pageId,
-      })) as { ok?: boolean; kind?: string; reason?: string };
+      })) as { ok?: boolean; kind?: string; reason?: string; jobId?: string };
       if (sent?.kind === "canceled") {
         if (pill) restorePill(pill, status);
         return;
@@ -529,8 +577,7 @@ async function openPost(root: ShadowRoot, site: SiteId, status: PageStatus, sele
         rememberJob(fresh.block, confirmKey);
         liveMessageKeys.add(confirmKey);
         paintWaiting(pill);
-        const block = fresh.block;
-        toast(root, waitingToast(result.room || status.room), { icon: "none", action: { label: POST_COPY.cancelPost, onClick: () => void cancelQueued(root, currentKey(block), pill, result.room || status.room) } });
+        showWaitingToast(root, result.room || status.room, sent.jobId || confirmKey);
         void refreshPill();
         return;
       }
@@ -542,7 +589,7 @@ async function openPost(root: ShadowRoot, site: SiteId, status: PageStatus, sele
         paintFailed(pill, false);
         if (reason === "forbidden") toast(root, roomRejected(room), { icon: "none" });
         else if (reason === "rejected") toast(root, POST_COPY.tokenRejected, { icon: "none" });
-        openFailed(root, room, fresh.block, reason);
+        openFailed(root, room, fresh.block, reason, reason === "conflict" ? () => void openPost(root, site, status, selectors, fresh, 1) : undefined);
         void refreshPill();
         return;
       }
@@ -764,6 +811,8 @@ function paintWaiting(pill: Element | null): void {
 
 function paintFailed(pill: Element | null, expired: boolean): void {
   if (!(pill instanceof HTMLElement)) return;
+  const root = pill.getRootNode();
+  if (root instanceof ShadowRoot) root.querySelector(".toast")?.remove();
   pill.removeAttribute("disabled");
   pill.classList.remove("busy", "done", "warn");
   pill.classList.add("danger");
@@ -798,9 +847,10 @@ function openWaiting(root: ShadowRoot, room: string, block: Element, queuedAt: n
   );
 }
 
-function openFailed(root: ShadowRoot, room: string, block: Element, reason: "rejected" | "forbidden" | "conflict"): void {
+function openFailed(root: ShadowRoot, room: string, block: Element, reason: "rejected" | "forbidden" | "conflict", again?: () => void): void {
   const pop = popover(root, POST_COPY.failedPill, "below");
-  if (reason !== "conflict") pop.body.append(hint(reason === "forbidden" ? roomRejected(room) : POST_COPY.tokenRejected));
+  if (reason === "conflict") pop.body.append(hint(conflictBody(room)));
+  else pop.body.append(hint(reason === "forbidden" ? roomRejected(room) : POST_COPY.tokenRejected));
   const pill = root.querySelector(".pbtn");
   pop.footer.append(
     smallButton(POST_COPY.cancelPost, false, () => {
@@ -808,7 +858,12 @@ function openFailed(root: ShadowRoot, room: string, block: Element, reason: "rej
       void cancelQueued(root, currentKey(block), pill, room);
     }),
   );
-  if (reason !== "conflict") {
+  if (reason === "conflict") {
+    pop.footer.append(smallButton(POST_COPY.postAgain, true, () => {
+      pop.close();
+      again?.();
+    }));
+  } else {
     pop.footer.append(
       smallButton(POST_COPY.tryAgain, true, () => {
         pop.close();
@@ -843,7 +898,7 @@ async function cancelQueued(root: ShadowRoot, key: string, pill: Element | null,
   }
   if (result?.kind === "already_posted") {
     paintPosted(pill, result.at);
-    toast(root, postedToast(room));
+    toast(root, tooLateToCancel(room || "the room"));
     return;
   }
   liveMessageKeys.delete(key);
@@ -899,6 +954,14 @@ function applyFlush(site: SiteId, status: PageStatus, hosts: Map<string, HTMLEle
     const root = pillFor(sent[0].messageKey)?.getRootNode();
     if (root instanceof ShadowRoot) toast(root, batchPostedToast(sent[0].room || status.room, sent.length), { icon: "check" });
   }
+}
+
+function showWaitingToast(root: ShadowRoot, room: string, jobId: string): void {
+  const pill = root.querySelector(".pbtn");
+  toast(root, waitingToast(room), {
+    icon: "none",
+    action: { label: POST_COPY.cancelPost, onClick: () => void cancelQueued(root, jobId, pill, room) },
+  });
 }
 
 function toast(root: ShadowRoot, text: string, extra?: { icon?: "check" | "none"; action?: { label: string; onClick: () => void }; undo?: () => void } | (() => void)): void {

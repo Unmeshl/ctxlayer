@@ -1,3 +1,5 @@
+import { existsSync } from "node:fs";
+import path from "node:path";
 import { spawn, type ChildProcess } from "node:child_process";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { CtxApi } from "../src/api/client";
@@ -5,7 +7,7 @@ import { cancelQueuedJob, flushPostJobs, sendApprovedPost, settleReportedPost } 
 import { probeServer } from "../src/domain/connection";
 import { postSurface } from "../src/posts/job";
 import { stableMessageKey } from "../src/domain/external-id";
-import { messageRef, readMessageRef, rekeyMessageRefs, rememberJob, resetMessageRefCounts, resolveMessageKey, type MessagePeer } from "../src/domain/message-ref";
+import { bindStoredMessage, messageRef, readMessageRef, rekeyMessageRefs, rememberJob, resetMessageRefCounts, resolveMessageKey, type MessagePeer } from "../src/domain/message-ref";
 import { POST_STABLE_MS, nextPillTrack, postPillReady, previewWentStale } from "../src/domain/post-ready";
 import { messageSurface, PostStore } from "../src/posts/store";
 import { RawStore } from "../src/raw/client";
@@ -22,8 +24,13 @@ let token = "";
 let ghost = "";
 let control = "";
 
+function pythonFor(dir: string): string {
+  const venv = path.join(dir, ".venv", "bin", "python");
+  return existsSync(venv) ? venv : "python3";
+}
+
 function start(dir: string): Promise<void> {
-  child = spawn("python3", [new URL("./support/run_ctx_local.py", import.meta.url).pathname, dir], {
+  child = spawn(pythonFor(dir), [new URL("./support/run_ctx_local.py", import.meta.url).pathname, dir], {
     stdio: ["ignore", "pipe", "pipe"],
   });
   return new Promise((resolve, reject) => {
@@ -683,16 +690,21 @@ describe.skipIf(!ctxLocalDir)("extension client against real http_server.py and 
     const conv = "https://claude.ai/chat/11111111-2222-4333-8444-555555555555";
     const keyA = await stableMessageKey({ site: "claude", url: conv, text: "alpha", siteMessageId: "msg-a" });
     const keyB = await stableMessageKey({ site: "claude", url: conv, text: "beta", siteMessageId: "msg-b" });
-    const idLess = await stableMessageKey({ site: "claude", url: conv, text: "only once" });
-    const twin = await stableMessageKey({ site: "claude", url: conv, text: "only once" });
+    const idLess = await stableMessageKey({ site: "claude", url: conv, text: "only once", role: "assistant" });
+    const twin = await stableMessageKey({ site: "claude", url: conv, text: "only once", role: "assistant" });
+    const userYes = await stableMessageKey({ site: "claude", url: conv, text: "yes", role: "user" });
+    const assistantYes = await stableMessageKey({ site: "claude", url: conv, text: "yes", role: "assistant" });
     expect(keyA).toBe("claude\u001fmsg-a");
     expect(keyB).toBe("claude\u001fmsg-b");
     const parts = idLess.split("\u001f");
-    expect(parts).toHaveLength(3);
+    expect(parts).toHaveLength(4);
     expect(parts[0]).toBe("claude");
     expect(parts[1]).toBe("/chat/11111111-2222-4333-8444-555555555555");
-    expect(parts[2]).toMatch(/^[0-9a-f]{64}$/);
+    expect(parts[2]).toBe("assistant");
+    expect(parts[3]).toMatch(/^[0-9a-f]{64}$/);
     expect(twin).toBe(idLess);
+    expect(userYes).not.toBe(assistantYes);
+    expect(userYes.split("\u001f")[2]).toBe("user");
     const posts = new PostStore("two-messages");
     const rawStore = new RawStore({ base, token, queue: new RawQueue(indexedDB, () => Date.now(), "two-raw") });
     const api = new CtxApi({ base, token, sleep: async () => undefined, attempts: 1 });
@@ -1055,6 +1067,62 @@ describe.skipIf(!ctxLocalDir)("extension client against real http_server.py and 
     const bodies = (seen.bodies ?? []).filter((row) => row.path === "/ingest").map((row) => JSON.stringify(row.body));
     expect(bodies.some((body) => body.includes("partial") && !body.includes("PLUS FINAL"))).toBe(true);
     expect(ingestCount(seen) - beforeGrown).toBe(1);
+  });
+
+  it("binds a grown reply after re-render or reload, and keeps a user yes off the assistant", async () => {
+    const url = "https://chatgpt.com/c/11111111-2222-4333-8444-555555555555";
+    const path = "/c/11111111-2222-4333-8444-555555555555";
+    const partialKey = await stableMessageKey({ site: "chatgpt", url, text: "partial", role: "assistant" });
+    const grownKey = await stableMessageKey({ site: "chatgpt", url, text: "partial plus more text", role: "assistant" });
+    const userKey = await stableMessageKey({ site: "chatgpt", url, text: "yes", role: "user" });
+    const assistantKey = await stableMessageKey({ site: "chatgpt", url, text: "yes", role: "assistant" });
+    expect(userKey).not.toBe(assistantKey);
+    let up = false;
+    const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (!up && (String(input).includes("/ingest") || String(input).includes("/v1/save"))) throw new Error("down");
+      return fetch(input, init);
+    }) as typeof fetch;
+    const rawStore = new RawStore({ base, token, fetchImpl, queue: new RawQueue(indexedDB, () => Date.now(), "grown-raw") });
+    const api = new CtxApi({ base, token, fetchImpl, sleep: async () => undefined, attempts: 1 });
+    const settings = { ...DEFAULT_SETTINGS, credential: token, serverUrl: base, thread: "grown-room", layerId: "", scope: "" as const };
+    const posts = new PostStore("grown-rebind");
+    const send = (messageKey: string, raw: string, role: "user" | "assistant") =>
+      sendApprovedPost(settings, { raw, approved: `${raw} summary`, role, extId: "x", externalId: messageKey, messageKey, site: "chatgpt", path, index: 0 }, { api, raw: rawStore, posts });
+    expect((await send(partialKey, "partial", "assistant")).kind).toBe("queued");
+    const waiting = await posts.waiting();
+    expect(waiting).toHaveLength(1);
+    const stored = waiting.map((job) => ({
+      messageKey: job.messageKey || job.key,
+      jobId: job.key,
+      role: job.role,
+      path: job.path,
+      site: job.site,
+      text: job.raw,
+      at: job.enqueuedAt,
+    }));
+    const rebound = bindStoredMessage({ contentKey: grownKey, site: "chatgpt", path, role: "assistant", text: "partial plus more text", stored });
+    const reloaded = bindStoredMessage({ contentKey: grownKey, site: "chatgpt", path, role: "assistant", text: "partial plus more text", stored });
+    expect(rebound).toEqual({ messageKey: partialKey, jobId: waiting[0]?.key });
+    expect(reloaded).toEqual(rebound);
+    expect((await send(rebound.messageKey, "partial plus more text", "assistant")).kind).toBe("queued");
+    expect(await posts.waiting()).toHaveLength(1);
+    expect((await posts.waiting())[0]?.raw).toBe("partial");
+    const before = ingestCount(await (await fetch(`${control}/seen`)).json());
+    expect((await cancelQueuedJob(posts, rebound.jobId)).kind).toBe("canceled");
+    expect(await posts.waiting()).toEqual([]);
+    expect(ingestCount(await (await fetch(`${control}/seen`)).json()) - before).toBe(0);
+
+    up = true;
+    const roles = new PostStore("role-yes");
+    const upRaw = new RawStore({ base, token, queue: new RawQueue(indexedDB, () => Date.now(), "role-yes-raw") });
+    const upApi = new CtxApi({ base, token, sleep: async () => undefined, attempts: 1 });
+    const beforeYes = ingestCount(await (await fetch(`${control}/seen`)).json());
+    const sendUp = (messageKey: string, role: "user" | "assistant") =>
+      sendApprovedPost(settings, { raw: "yes", approved: "yes summary", role, extId: "x", externalId: messageKey, messageKey, site: "chatgpt", path, index: 1 }, { api: upApi, raw: upRaw, posts: roles });
+    expect((await sendUp(userKey, "user")).kind).toBe("posted");
+    expect(messageSurface(await roles.load(), assistantKey)).toBe("default");
+    expect((await sendUp(assistantKey, "assistant")).kind).toBe("posted");
+    expect(ingestCount(await (await fetch(`${control}/seen`)).json()) - beforeYes).toBe(2);
   });
 
   it("treats a trailing newline and a shifted position as the same message", async () => {

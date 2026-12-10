@@ -314,6 +314,9 @@ async function pageStatus(site: SiteId): Promise<Record<string, unknown>> {
     posts: [
       ...(await posts().list()).filter((job) => job.site === site).map((job) => ({
         messageKey: job.messageKey || job.key,
+        jobId: job.key,
+        role: job.role,
+        raw: job.raw,
         index: job.index,
         path: job.path,
         status: job.status,
@@ -328,6 +331,9 @@ async function pageStatus(site: SiteId): Promise<Record<string, unknown>> {
         .filter(([, item]) => item.site === site)
         .map(([messageKey, item]) => ({
           messageKey,
+          jobId: item.externalId,
+          role: item.role ?? "",
+          raw: item.raw ?? "",
           index: item.index,
           path: item.path ?? "",
           status: "posted",
@@ -654,6 +660,8 @@ async function rememberPost(message: Record<string, unknown>, raw: string, exter
     site: String(message.site ?? ""),
     path: String(message.path ?? ""),
     index: Number(message.index ?? 0),
+    role: message.role === "user" ? "user" : "assistant",
+    raw,
   };
   await chrome.storage.local.set({ [POSTED_KEY]: prunePosted(posted, Date.now()) });
 }

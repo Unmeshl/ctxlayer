@@ -15,9 +15,12 @@ export async function messageExternalId(parts: {
   return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-/** Trim, collapse whitespace, and treat CRLF and LF as the same. A trailing newline does not change identity. */
+/**
+ * Spec v1.5: trim the ends, collapse runs of spaces and tabs, keep every newline.
+ * Blank lines stay. CRLF and LF are the same line break.
+ */
 export function normalizeMessageText(text: string): string {
-  return text.replace(/\r\n/g, "\n").replace(/\r/g, "\n").replace(/\s+/g, " ").trim();
+  return text.replace(/\r\n/g, "\n").replace(/\r/g, "\n").replace(/[ \t]+/g, " ").trim();
 }
 
 /** The chat in this URL. The path, without a query or a trailing slash. Position is not part of it. */
@@ -38,22 +41,24 @@ export function isNewChatPath(path: string): boolean {
 }
 
 /**
- * Identity of one chat message.
+ * Identity of one chat message (spec v1.5). No message index.
  * With the site's own message id: site and that id. The conversation path is left out.
- * Without an id: site, conversation path, and a hash of the normalized text.
- * The same text in one conversation is one post. Where it sits in the DOM is not part of the key.
+ * Without an id: site, conversation path, role, and a hash of the normalized text.
+ * The same text and role in one conversation is one post.
  */
 export async function stableMessageKey(parts: {
   site: string;
   url: string;
   siteMessageId?: string | null;
   text: string;
+  role?: string;
 }): Promise<string> {
   const siteId = parts.siteMessageId?.trim() ?? "";
   if (siteId) return [parts.site, siteId].join("\u001f");
   const conversation = conversationIdFromUrl(parts.url);
+  const role = parts.role?.trim() || "assistant";
   const textHash = await sha256(normalizeMessageText(parts.text));
-  return [parts.site, conversation, textHash].join("\u001f");
+  return [parts.site, conversation, role, textHash].join("\u001f");
 }
 
 async function sha256(text: string): Promise<string> {
