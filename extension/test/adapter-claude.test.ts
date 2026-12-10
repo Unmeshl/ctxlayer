@@ -51,15 +51,39 @@ describe("claude adapter", () => {
       next.id = "new";
       if (changeUrl) dom.window.history.pushState({}, "", "/chat/two");
       doc.body.replaceChildren(next);
-      await new Promise((resolve) => setTimeout(resolve, 20));
+      await new Promise((resolve) => setTimeout(resolve, 80));
       const bubble = doc.createElement("div");
       bubble.setAttribute("data-testid", "user-message");
       bubble.textContent = "fresh";
       next.append(bubble);
-      await new Promise((resolve) => setTimeout(resolve, 20));
+      await new Promise((resolve) => setTimeout(resolve, 80));
       expect(seen.some((row) => row.includes("fresh"))).toBe(true);
       stop();
     }
+  });
+
+  it("sees a message after a nested list root is swapped, without a URL change", async () => {
+    const dom = new JSDOM(
+      `<div id="root"><div class="app"><main id="old"><div data-testid="user-message">old</div></main></div></div>`,
+      { url: "https://claude.ai/chat/one" },
+    );
+    const doc = dom.window.document;
+    const seen: string[] = [];
+    const stop = watchThread(doc, () => claudeSelectors, () => {
+      seen.push(readMessages(doc, claudeSelectors).map((message) => message.text).join("|"));
+    });
+    const app = doc.createElement("div");
+    app.className = "app";
+    const main = doc.createElement("main");
+    const bubble = doc.createElement("div");
+    bubble.setAttribute("data-testid", "user-message");
+    bubble.textContent = "nested";
+    main.append(bubble);
+    app.append(main);
+    doc.querySelector("#root")?.replaceChildren(app);
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    expect(seen.some((row) => row.includes("nested"))).toBe(true);
+    stop();
   });
 
   it("reads the grown text of a streaming message and keeps its site id", async () => {

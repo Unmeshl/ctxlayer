@@ -1,8 +1,15 @@
 export class HttpError extends Error {
-  constructor(readonly status: number) {
+  constructor(readonly status: number, readonly body?: unknown) {
     super(status === 0 ? "ctxlayer request failed (network)" : `ctxlayer request failed (${status})`);
     this.name = "HttpError";
   }
+}
+
+/** A 409 on this job's own save id. The stored row's local_id lets the job continue. */
+export function localIdFromSaveConflict(error: unknown): number | null {
+  if (!(error instanceof HttpError) || error.status !== 409 || !error.body || typeof error.body !== "object") return null;
+  const details = (error.body as { error?: { details?: { local_id?: unknown } } }).error?.details;
+  return typeof details?.local_id === "number" ? details.local_id : null;
 }
 
 export function isRetryable(error: unknown): boolean {

@@ -84,4 +84,6 @@ export interface SiteSelectors {
    * Checked against the fixtures in extension/test/fixtures. See each adapter.
    */
   messageId?: string[];
+  /** Present while the site is still writing this answer. Unconfirmed on the live site. */
+  streaming?: string[];
 }

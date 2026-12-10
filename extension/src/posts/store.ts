@@ -1,3 +1,4 @@
+import { isNewChatPath } from "../domain/external-id";
 import type { PostJob } from "./job";
 import { withQueueLock } from "./lock";
 
@@ -76,6 +77,30 @@ export function loggedJobId(state: QueueState, messageKey: string, now = Date.no
   if (live) return live.key;
   const sent = [...state.records].reverse().find((item) => item.until > now && item.outcome === "sent" && (item.messageKey === messageKey || item.key === messageKey));
   return sent?.key ?? messageKey;
+}
+
+/**
+ * A new chat just received its conversation path. Live id-less jobs from that tab
+ * move from the old path to the new one. Jobs that already have a site message id
+ * do not include the path, so they stay put.
+ */
+export function rekeyNewChatJobs(
+  state: QueueState,
+  input: { site: string; fromPath: string; toPath: string; pageId: string },
+): number {
+  if (!input.pageId || !isNewChatPath(input.fromPath) || isNewChatPath(input.toPath) || input.fromPath === input.toPath) return 0;
+  let moved = 0;
+  for (const job of state.jobs) {
+    if (job.pageId !== input.pageId) continue;
+    if (job.status !== "waiting" && job.status !== "failed") continue;
+    const parts = (job.messageKey ?? "").split("\u001f");
+    if (parts.length < 4 || parts[0] !== input.site || parts[1] !== input.fromPath) continue;
+    parts[1] = input.toPath;
+    job.messageKey = parts.join("\u001f");
+    job.path = input.toPath;
+    moved += 1;
+  }
+  return moved;
 }
 
 /** What the pill shows for one message: its live job, else a posted record, else the plain Post pill. */
@@ -217,6 +242,10 @@ export class PostStore {
       if (sent) return { kind: "already_posted", at: sent.at };
       return { kind: "not_found" };
     });
+  }
+
+  rekey(input: { site: string; fromPath: string; toPath: string; pageId: string }): Promise<number> {
+    return withQueue(this, async (state) => rekeyNewChatJobs(state, input));
   }
 
   clear(): Promise<void> {

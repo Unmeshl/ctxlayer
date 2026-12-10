@@ -1,8 +1,9 @@
 import css from "../ui/ui.css";
 import { checkIcon, layersIcon, upIcon } from "../ui/icons";
-import { findComposer, findComposerBox, insertAtCaret, messageOnBlock, readMessages, undoInsert, watchThread, type ChatMessage } from "../adapters/read";
+import { findComposer, findComposerBox, insertAtCaret, messageIsStreaming, messageOnBlock, readMessages, undoInsert, watchThread, type ChatMessage } from "../adapters/read";
 import { pillStyle, placeComposerPill, popoverPlacement, themeFromBackground, type Box } from "../domain/anchor";
-import { shouldAutoPreview, stableMessageKey } from "../domain/external-id";
+import { conversationIdFromUrl, isNewChatPath, normalizeMessageText, shouldAutoPreview, stableMessageKey } from "../domain/external-id";
+import { POST_STABLE_MS, postPillReady } from "../domain/post-ready";
 import type { InsertDraft } from "../domain/format";
 import { POST_COPY, batchPostedToast, postedToast, roomRejected, waitingBody, waitingToast } from "../domain/post-copy";
 import { formatClock } from "../domain/format";
@@ -32,6 +33,9 @@ interface PageStatus {
 }
 
 const seenAuto = new Set<string>();
+const textSeen = new Map<string, { text: string; at: number }>();
+const pageId = crypto.randomUUID();
+let conversationPath = "";
 let activeRoom = "";
 let refreshPill: () => Promise<void> = async () => undefined;
 let activeSelectors: SiteSelectors = {
@@ -117,7 +121,15 @@ export function startPage(site: SiteId, base: SiteSelectors): void {
     };
     if (!armed) {
       armed = true;
-      watchThread(document, () => selectors, () => schedule(draw));
+      conversationPath = conversationIdFromUrl(location.href);
+      watchThread(document, () => selectors, () => schedule(draw), () => {
+        const next = conversationIdFromUrl(location.href);
+        const from = conversationPath;
+        if (next === from) return;
+        conversationPath = next;
+        if (!isNewChatPath(from) || isNewChatPath(next)) return;
+        void chrome.runtime.sendMessage({ type: "rekey-posts", site, fromPath: from, toPath: next, pageId });
+      });
       window.addEventListener("resize", () => schedule(draw));
       document.addEventListener("scroll", () => schedule(draw), true);
     }
@@ -132,20 +144,41 @@ function schedule(draw: () => void): void {
 }
 
 let mountGeneration = 0;
+let pillWait = 0;
 
 async function mount(site: SiteId, selectors: SiteSelectors, status: PageStatus, hosts: Map<string, HTMLElement>): Promise<void> {
   const generation = ++mountGeneration;
   activeSelectors = selectors;
   mountComposer(selectors, hosts);
   const messages = readMessages(document, selectors);
-  const rows = await Promise.all(messages.map(async (message) => ({
-    message,
-    messageKey: await stableMessageKey({ site, url: location.href, siteMessageId: message.siteId, text: message.text }),
-    pillKey: pillKey(message),
-  })));
+  const seenText = new Map<string, number>();
+  const now = Date.now();
+  let waitMs = 0;
+  const rows = [];
+  for (const message of messages) {
+    const norm = normalizeMessageText(message.text);
+    const occurrence = message.siteId ? 0 : seenText.get(norm) ?? 0;
+    if (!message.siteId) seenText.set(norm, occurrence + 1);
+    const key = pillKey(message);
+    const prior = textSeen.get(key);
+    const changedAt = prior && prior.text === message.text ? prior.at : now;
+    textSeen.set(key, { text: message.text, at: changedAt });
+    const streaming = messageIsStreaming(message.block, document, selectors);
+    const ready = postPillReady({ changedAt, now, streaming });
+    if (!ready) waitMs = Math.max(waitMs, streaming ? POST_STABLE_MS : changedAt + POST_STABLE_MS - now);
+    rows.push({
+      message,
+      messageKey: await stableMessageKey({ site, url: location.href, siteMessageId: message.siteId, text: message.text, occurrence }),
+      pillKey: key,
+      ready,
+    });
+  }
   if (generation !== mountGeneration) return;
+  window.clearTimeout(pillWait);
+  if (waitMs > 0) pillWait = window.setTimeout(() => schedule(() => void mount(site, selectors, status, hosts)), waitMs);
   const live = new Set<string>(["composer", "selection"]);
   for (const row of rows) {
+    if (!row.ready) continue;
     live.add(row.pillKey);
     mountPost(site, status, row.message, row.messageKey, row.pillKey, hosts);
     if (shouldAutoPreview(status.autoSave, row.message.role, seenAuto.has(row.messageKey))) {
@@ -442,6 +475,7 @@ async function openPost(root: ShadowRoot, site: SiteId, status: PageStatus, sele
         siteMessageId: fresh.siteId,
         approved,
         again: generation > 0,
+        pageId,
       })) as { ok?: boolean; kind?: string; reason?: string };
       if (sent?.kind === "canceled") {
         if (pill) restorePill(pill, status);

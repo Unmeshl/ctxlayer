@@ -4,7 +4,7 @@ import "fake-indexeddb/auto";
 import { HttpError } from "../src/shared/errors";
 import { MAX_AGE_MS } from "../src/raw/queue";
 import { POST_COPY, waitingPopupLine, waitingToast } from "../src/domain/post-copy";
-import { flushPostJobs } from "../src/background/actions";
+import { flushPostJobs, sendApprovedPost } from "../src/background/actions";
 import { postSurface, stepPost, type PostJob } from "../src/posts/job";
 import { PostStore } from "../src/posts/store";
 import { DEFAULT_SETTINGS } from "../src/shared/settings";
@@ -106,6 +106,47 @@ describe("queued post job", () => {
       expect(second.type).toBe("failed");
     }
     expect(calls).toBe(1);
+  });
+
+  it("continues after a 409 on its own save and does not let that job block the next one", async () => {
+    const posts = new PostStore("conflict-queue");
+    const settings = { ...DEFAULT_SETTINGS, credential: "t", serverUrl: "http://127.0.0.1:9", thread: "room-1" };
+    let ingests = 0;
+    const pointer = {
+      v: 1 as const, store_id: "s", device_id: "d", thread: "room-1", msg_id_from: 42, msg_id_to: 42, sha256: "ab", scope: "personal" as const, layer_id: "user:forge",
+    };
+    const raw = {
+      saveNow: async (input: { body: string }) => {
+        if (input.body === "own raw") throw new HttpError(409, { error: { code: "ext_id_conflict", message: "exists", details: { local_id: 42 } } });
+        if (input.body === "stuck raw") throw new HttpError(0);
+        return { localId: 7, created: true, queued: false, duplicate: false, layerId: "user:forge", scope: "personal" as const };
+      },
+      makePointer: async () => pointer,
+    };
+    const api = { ingestSummary: async () => { ingests += 1; return { id: 1, duplicate: false }; } };
+    const own = await sendApprovedPost(
+      settings,
+      { raw: "own raw", approved: "own summary", role: "user", extId: "x", externalId: "claude\u001fmsg-own", messageKey: "claude\u001fmsg-own" },
+      { api, raw, posts },
+    );
+    expect(own.kind).toBe("posted");
+    expect(ingests).toBe(1);
+    const stuck = await sendApprovedPost(
+      settings,
+      { raw: "stuck raw", approved: "stuck summary", role: "user", extId: "y", externalId: "claude\u001fmsg-stuck", messageKey: "claude\u001fmsg-stuck" },
+      { api, raw, posts },
+    );
+    expect(stuck.kind).toBe("queued");
+    const next = await sendApprovedPost(
+      settings,
+      { raw: "other raw", approved: "other summary", role: "user", extId: "z", externalId: "claude\u001fmsg-other", messageKey: "claude\u001fmsg-other" },
+      { api, raw, posts },
+    );
+    expect(next.kind).toBe("posted");
+    expect(ingests).toBe(2);
+    const waiting = await posts.waiting();
+    expect(waiting.map((item) => item.messageKey)).toEqual(["claude\u001fmsg-stuck"]);
+    expect(waiting[0]?.nextAttemptAt ?? 0).toBeGreaterThan(Date.now());
   });
 
   it("shows the popup count and the queued sentences", () => {

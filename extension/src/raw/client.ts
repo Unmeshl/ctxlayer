@@ -149,7 +149,18 @@ export class RawStore {
       if (error instanceof HttpError) throw error;
       throw new HttpError(0);
     }
-    if (!response.ok) throw new HttpError(response.status);
+    if (!response.ok) {
+      const text = await response.text();
+      let body: unknown;
+      if (text) {
+        try {
+          body = JSON.parse(text) as unknown;
+        } catch {
+          body = text;
+        }
+      }
+      throw new HttpError(response.status, body);
+    }
     const text = await response.text();
     if (!text) return {};
     return JSON.parse(text) as unknown;

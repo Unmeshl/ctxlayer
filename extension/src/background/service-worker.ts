@@ -121,6 +121,16 @@ async function handle(message: Record<string, unknown>, sender: chrome.runtime.M
       return previewPost(message);
     case "confirm-post":
       return confirmPost(message);
+    case "rekey-posts":
+      return {
+        ok: true,
+        moved: await posts().rekey({
+          site: String(message.site ?? ""),
+          fromPath: String(message.fromPath ?? ""),
+          toPath: String(message.toPath ?? ""),
+          pageId: String(message.pageId ?? ""),
+        }),
+      };
     case "cancel-post":
       return cancelPost(String(message.messageKey ?? message.key ?? ""));
     case "retry-post":
@@ -267,10 +277,11 @@ async function confirmPost(message: Record<string, unknown>): Promise<Record<str
         raw,
         approved: String(message.approved ?? ""),
         role,
-        extId: messageKey.slice(0, 24),
+        extId: "",
         externalId: messageKey,
         messageKey,
         again: message.again === true,
+        pageId: typeof message.pageId === "string" ? message.pageId : undefined,
         site: String(message.site ?? ""),
         path: String(message.path ?? ""),
         index: Number(message.index ?? 0),

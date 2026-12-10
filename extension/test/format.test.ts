@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { formatInsert } from "../src/domain/format";
 import { messageExternalId, stableMessageKey, shouldAutoPreview } from "../src/domain/external-id";
+import { postPillReady, POST_STABLE_MS } from "../src/domain/post-ready";
 import { hashBodies } from "../src/raw/hash";
 import { createHash } from "node:crypto";
 import { DEFAULT_SETTINGS } from "../src/shared/settings";
@@ -56,8 +57,16 @@ describe("external id", () => {
     const otherChat = await stableMessageKey({ site: "claude", url: "https://claude.ai/chat/other999", text: "X", siteMessageId: null });
     expect(otherChat).not.toBe(base);
     const partial = await stableMessageKey({ site: "chatgpt", url: "https://chatgpt.com/c/abc12345", text: "QA partial", siteMessageId: "turn-1" });
-    const grown = await stableMessageKey({ site: "chatgpt", url: "https://chatgpt.com/c/abc12345", text: "QA partial PLUS FINAL ANSWER", siteMessageId: "turn-1" });
+    const grown = await stableMessageKey({ site: "chatgpt", url: "https://chatgpt.com/c/other", text: "QA partial PLUS FINAL ANSWER", siteMessageId: "turn-1" });
     expect(grown).toBe(partial);
+    expect(partial).toBe("chatgpt\u001fturn-1");
+    const first = await stableMessageKey({ site: "claude", url, text: "OK", occurrence: 0 });
+    const second = await stableMessageKey({ site: "claude", url, text: "OK", occurrence: 1 });
+    expect(first).not.toBe(second);
+    expect(first.split("\u001f")[1]).toBe("/chat/abc12345");
+    expect(postPillReady({ changedAt: 0, now: POST_STABLE_MS - 1, streaming: false })).toBe(false);
+    expect(postPillReady({ changedAt: 0, now: POST_STABLE_MS, streaming: false })).toBe(true);
+    expect(postPillReady({ changedAt: 0, now: POST_STABLE_MS + 10, streaming: true })).toBe(false);
   });
 
   it("does not auto-preview unless the switch is on", () => {

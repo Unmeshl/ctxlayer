@@ -75,15 +75,27 @@ export function messageOnBlock(doc: Document, selectors: SiteSelectors, block: H
   return readMessages(doc, selectors).find((message) => message.block === block) ?? null;
 }
 
+/** True when this message, or a stop control for the latest answer, is still streaming. */
+export function messageIsStreaming(block: HTMLElement, doc: Document, selectors: SiteSelectors): boolean {
+  const names = selectors.streaming ?? [];
+  if (!names.length) return false;
+  if (queryFirst(block, names)) return true;
+  if (!queryFirst(doc, names)) return false;
+  const assistants = queryAll(doc, selectors.assistantMessage);
+  const last = assistants[assistants.length - 1];
+  return last === block || Boolean(last && last.contains(block));
+}
+
 /**
- * Watch the message list, and move that watch when the list root is replaced.
- * The body observer is childList only, with no subtree. A URL change through
- * pushState, replaceState, or popstate also re-resolves the root.
+ * Watch the message list, and move that watch when the list root is disconnected.
+ * The body observer is childList and subtree so a nested swap is visible, and its
+ * callback only checks isConnected, throttled. A URL change re-resolves too.
  */
-export function watchThread(doc: Document, selectors: () => SiteSelectors, onMutate: () => void): () => void {
+export function watchThread(doc: Document, selectors: () => SiteSelectors, onMutate: () => void, onNavigate?: () => void): () => void {
   const ViewObserver = doc.defaultView?.MutationObserver ?? MutationObserver;
   let current: HTMLElement | null = null;
   let list: MutationObserver | null = null;
+  let rootCheck = 0;
   const attach = (notify: boolean) => {
     const next = findThread(doc, selectors());
     if (current === next && next.isConnected && list) return;
@@ -94,15 +106,20 @@ export function watchThread(doc: Document, selectors: () => SiteSelectors, onMut
     if (notify) onMutate();
   };
   attach(false);
+  const checkRoot = () => {
+    rootCheck = 0;
+    if (!current || !current.isConnected) attach(true);
+  };
   const body = new ViewObserver(() => {
-    const next = findThread(doc, selectors());
-    if (!current || !current.isConnected || next !== current) attach(true);
+    if (rootCheck) return;
+    const timer = doc.defaultView?.setTimeout(checkRoot, 40) ?? 0;
+    rootCheck = timer as unknown as number;
   });
-  body.observe(doc.body, { childList: true });
+  body.observe(doc.body, { childList: true, subtree: true });
   const view = doc.defaultView;
   const onNav = () => {
-    const next = findThread(doc, selectors());
-    if (!current || !current.isConnected || next !== current) attach(true);
+    onNavigate?.();
+    if (!current || !current.isConnected) attach(true);
   };
   view?.addEventListener("popstate", onNav);
   const hist = view?.history;
@@ -123,6 +140,7 @@ export function watchThread(doc: Document, selectors: () => SiteSelectors, onMut
   return () => {
     list?.disconnect();
     body.disconnect();
+    if (rootCheck) doc.defaultView?.clearTimeout(rootCheck);
     view?.removeEventListener("popstate", onNav);
     navigation?.removeEventListener("navigatesuccess", onNav);
     if (hist && push && replace) {

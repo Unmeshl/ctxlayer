@@ -1,12 +1,11 @@
 import { CtxApi } from "../api/client";
 import { formatClock, formatInsert, type InsertDraft } from "../domain/format";
-import { messageExternalId } from "../domain/external-id";
-import { stepPost, type FailReason, type PostJob } from "../posts/job";
+import { stepPost, POST_BACKOFF_MS, type FailReason, type PostJob } from "../posts/job";
 import { dropJob, enqueue, finish, liveJob, messageKeyOf, recordOf, withQueue, type PostStore, type QueueState } from "../posts/store";
 import type { RawStore, SaveInput } from "../raw/client";
 import { POST_CAP } from "../shared/settings";
 import type { Settings } from "../shared/types";
-import { HttpError } from "../shared/errors";
+import { HttpError, localIdFromSaveConflict } from "../shared/errors";
 import { TrimmedExtractiveSummarizer } from "../summary/summarizer";
 
 export interface InsertPreview {
@@ -63,6 +62,7 @@ export async function sendApprovedPost(
     externalId: string;
     messageKey?: string;
     again?: boolean;
+    pageId?: string;
     site?: string;
     path?: string;
     index?: number;
@@ -75,34 +75,19 @@ export async function sendApprovedPost(
   if (!settings.thread) throw new Error("missing-thread");
   if (!input.approved.trim()) throw new Error("no-turns");
   const now = deps.now ?? Date.now();
-  const messageKey = input.messageKey ?? input.externalId;
+  const messageKey = input.messageKey || input.externalId;
   const stored = await withQueue(deps.posts, async (state) => {
     const again = input.again === true;
     const live = liveJob(state, messageKey);
     if (live && !again) return live;
-    let generation = input.generation ?? 0;
-    let jobId = generation === 0 ? messageKey : input.externalId;
-    for (let step = 0; step < 8; step += 1) {
-      const rec = recordOf(state, jobId, now);
-      if (rec?.outcome === "sent" && !again) return null;
-      if (rec?.outcome === "canceled" || rec?.outcome === "sent") {
-        generation += 1;
-        jobId = await messageExternalId({
-          site: input.site ?? "",
-          path: input.path ?? "",
-          index: input.index ?? 0,
-          text: input.raw,
-          generation,
-        });
-        continue;
-      }
-      break;
-    }
+    const sent = state.records.find((item) => item.until > now && item.outcome === "sent" && (item.messageKey === messageKey || item.key === messageKey));
+    if (sent && !again) return null;
+    const jobId = crypto.randomUUID();
     const job: PostJob = {
       key: jobId,
       messageKey,
       externalId: jobId,
-      extId: jobId.slice(0, 24),
+      extId: jobId,
       thread: settings.thread,
       role: input.role,
       raw: input.raw,
@@ -112,7 +97,7 @@ export async function sendApprovedPost(
       site: input.site ?? "",
       path: input.path ?? "",
       index: input.index ?? 0,
-      generation,
+      generation: input.generation ?? 0,
       enqueuedAt: now,
       phase: "save",
       localId: null,
@@ -120,11 +105,17 @@ export async function sendApprovedPost(
       status: "waiting",
       failReason: "",
       sentAt: null,
+      nextAttemptAt: null,
+      pageId: input.pageId,
     };
     dropExpiredSiblings(state, job);
     return enqueue(state, job, now);
   });
-  if (!stored) return settleReportedPost(messageKey, { sent: [], failed: null, expired: [] }, deps.posts);
+  if (!stored) {
+    const sent = (await deps.posts.load()).records.find((item) => item.until > Date.now() && item.outcome === "sent" && (item.messageKey === messageKey || item.key === messageKey));
+    if (sent) return { kind: "posted", duplicate: true, at: sent.at };
+    return { kind: "queued" };
+  }
   const report = await flushPostJobs(settings, deps);
   return settleReportedPost(stored.key, report, deps.posts);
 }
@@ -143,10 +134,10 @@ export async function flushPostJobs(
   const sent: PostJob[] = [];
   const expired: PostJob[] = [];
   let failed: PostJob | null = null;
-  const paused = new Set<string>();
   for (;;) {
-    const step = await withQueue(deps.posts, (state) => runOne(state, settings, deps, paused));
-    if (step.type === "empty" || step.type === "paused") break;
+    const step = await withQueue(deps.posts, (state) => runOne(state, settings, deps));
+    if (step.type === "empty") break;
+    if (step.type === "deferred" || step.type === "dropped") continue;
     if (step.type === "done") sent.push(step.job);
     else if (step.type === "expired") expired.push(step.job);
     else if (step.type === "failed") {
@@ -161,10 +152,11 @@ async function runOne(
   state: QueueState,
   settings: Settings,
   deps: { api: Pick<CtxApi, "ingestSummary">; raw: Pick<RawStore, "saveNow" | "makePointer">; posts: PostStore; now?: number },
-  paused: Set<string>,
-): Promise<{ type: "empty" | "paused" | "dropped" } | { type: "done" | "expired" | "failed"; job: PostJob }> {
+): Promise<{ type: "empty" | "deferred" | "dropped" } | { type: "done" | "expired" | "failed"; job: PostJob }> {
   const now = deps.now ?? Date.now();
-  const waiting = state.jobs.filter((job) => job.status === "waiting" && !paused.has(job.key)).sort((a, b) => a.enqueuedAt - b.enqueuedAt);
+  const waiting = state.jobs
+    .filter((job) => job.status === "waiting" && (job.nextAttemptAt ?? 0) <= now)
+    .sort((a, b) => a.enqueuedAt - b.enqueuedAt);
   const job = waiting[0];
   if (!job) return { type: "empty" };
   if (recordOf(state, job.key, now)?.outcome === "canceled") {
@@ -179,8 +171,10 @@ async function runOne(
     dropJob(state, job.key);
     return { type: "dropped" };
   }
-  paused.add(outcome.job.key);
-  return { type: "paused" };
+  const delayed = { ...outcome.job, nextAttemptAt: now + POST_BACKOFF_MS };
+  const at = state.jobs.findIndex((item) => item.key === delayed.key);
+  if (at >= 0) state.jobs[at] = delayed;
+  return { type: "deferred" };
 }
 
 function postDeps(
@@ -213,9 +207,15 @@ function postDeps(
         scope: job.scope || settings.scope,
         layer_id: job.layerId || settings.layerId,
       };
-      const saved = await deps.raw.saveNow(save);
-      if (saved.localId == null) throw new HttpError(0);
-      return { localId: saved.localId, layerId: saved.layerId || save.layer_id, scope: saved.scope || save.scope };
+      try {
+        const saved = await deps.raw.saveNow(save);
+        if (saved.localId == null) throw new HttpError(0);
+        return { localId: saved.localId, layerId: saved.layerId || save.layer_id, scope: saved.scope || save.scope };
+      } catch (error) {
+        const localId = localIdFromSaveConflict(error);
+        if (localId == null) throw error;
+        return { localId, layerId: job.layerId || settings.layerId, scope: job.scope || settings.scope };
+      }
     },
     pointer: (job: PostJob) => deps.raw.makePointer(job.thread, job.layerId, job.localId ?? 0, job.localId ?? 0),
     ingest: async (job: PostJob) => {

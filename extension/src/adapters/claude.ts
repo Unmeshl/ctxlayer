@@ -15,4 +15,5 @@ export const claudeSelectors: SiteSelectors = {
   messageText: ["[data-message-content]", ".markdown", ".whitespace-pre-wrap"],
   thread: ["main", "[data-testid='conversation']"],
   messageId: ["data-message-id"],
+  streaming: ["[data-is-streaming]", "[aria-label='Stop responding']"],
 };

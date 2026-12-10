@@ -15,4 +15,5 @@ export const grokSelectors: SiteSelectors = {
   messageText: ["[data-message-content]", ".grok-message-text"],
   thread: ["main"],
   messageId: ["data-message-id"],
+  streaming: ["[data-testid='stop-generating']", "[aria-label='Stop']"],
 };

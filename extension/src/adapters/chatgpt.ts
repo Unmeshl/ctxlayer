@@ -15,4 +15,5 @@ export const chatgptSelectors: SiteSelectors = {
   messageText: [".markdown", "[data-message-content]", ".whitespace-pre-wrap"],
   thread: ["main", "[data-testid='conversation-turns']"],
   messageId: ["data-message-id"],
+  streaming: ["[data-testid='stop-button']", "[data-streaming]"],
 };

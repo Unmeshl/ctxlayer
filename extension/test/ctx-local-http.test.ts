@@ -334,7 +334,7 @@ describe("extension client against real http_server.py and mockctx", () => {
     expect(queued.kind).toBe("queued");
     online = true;
     const before = await (await fetch(`${control}/seen`)).json();
-    const flushP = flushPostJobs(settings, { api, raw: rawStore, posts });
+    const flushP = flushPostJobs(settings, { api, raw: rawStore, posts, now: Date.now() + 31_000 });
     await saveEnteredP;
     await new Promise((resolve) => setTimeout(resolve, 1));
     const confirmP = sendApprovedPost(
@@ -346,16 +346,17 @@ describe("extension client against real http_server.py and mockctx", () => {
     releaseSave?.();
     const [report, confirmed] = await Promise.all([flushP, confirmP]);
     expect(confirmed.kind).toBe("posted");
-    expect(report.sent.map((job) => job.externalId).sort()).toEqual(["during-a", "during-b"]);
+    expect(report.sent).toHaveLength(2);
+    expect(new Set(report.sent.map((job) => job.externalId)).size).toBe(2);
     const seen = (await (await fetch(`${control}/seen`)).json()) as { bodies: { path: string; body: Record<string, unknown> }[] };
     const ids = (seen.bodies ?? []).filter((row) => row.path === "/ingest").map((row) => String(row.body.external_id));
     const prior = ((before as { bodies?: { path: string; body: Record<string, unknown> }[] }).bodies ?? [])
       .filter((row) => row.path === "/ingest")
       .map((row) => String(row.body.external_id));
     const fresh = ids.slice(prior.length);
-    expect(fresh.filter((id) => id === "during-b")).toEqual(["during-b"]);
-    expect(fresh.filter((id) => id === "during-a")).toEqual(["during-a"]);
-    expect(await posts.get("during-b")).toBeNull();
+    expect(fresh).toHaveLength(2);
+    expect(new Set(fresh).size).toBe(2);
+    expect((await posts.list()).some((job) => job.messageKey === "during-b")).toBe(false);
   });
 
   it("queues a post while the server is unreachable and ingests it once after flush", async () => {
@@ -374,18 +375,18 @@ describe("extension client against real http_server.py and mockctx", () => {
       { api, raw: rawStore, posts },
     );
     expect(result.kind).toBe("queued");
-    const waiting = await posts.get("queue-ext-1");
+    const waiting = (await posts.list()).find((job) => job.messageKey === "queue-ext-1") ?? null;
     expect(postSurface({ ingested: false, job: waiting })).toBe("queued");
     expect(postSurface({ ingested: true, job: waiting })).toBe("queued");
     const before = ingestCount(await (await fetch(`${control}/seen`)).json());
     up = true;
-    const flushed = await flushPostJobs(settings, { api, raw: rawStore, posts });
+    const flushed = await flushPostJobs(settings, { api, raw: rawStore, posts, now: Date.now() + 31_000 });
     expect(flushed.sent).toHaveLength(1);
     expect(ingestCount(await (await fetch(`${control}/seen`)).json()) - before).toBe(1);
     const again = await flushPostJobs(settings, { api, raw: rawStore, posts });
     expect(again.sent).toHaveLength(0);
     expect(ingestCount(await (await fetch(`${control}/seen`)).json()) - before).toBe(1);
-    expect(await posts.get("queue-ext-1")).toBeNull();
+    expect((await posts.list()).some((job) => job.messageKey === "queue-ext-1")).toBe(false);
     expect(postSurface({ ingested: true, job: null })).toBe("already");
   });
 
@@ -515,7 +516,7 @@ describe("extension client against real http_server.py and mockctx", () => {
       { api, raw: new RawStore({ base, token, queue: new RawQueue(indexedDB, () => Date.now(), "reload-raw") }), posts: kept },
     );
     const reopened = new PostStore("reload-sent");
-    const end = await reopened.endOf("reload-ext");
+    const end = (await reopened.load()).records.find((item) => item.messageKey === "reload-ext" && item.outcome === "sent");
     expect(end?.outcome).toBe("sent");
     expect(end?.at).toEqual(expect.any(Number));
   });
@@ -673,6 +674,69 @@ describe("extension client against real http_server.py and mockctx", () => {
       { api: sibApi, raw: sibRaw, posts: expired },
     );
     expect((await expired.list()).filter((job) => job.status === "expired")).toEqual([]);
+  });
+
+  it("posts two messages in one conversation once each, with distinct job ids", async () => {
+    const conv = "https://claude.ai/chat/11111111-2222-4333-8444-555555555555";
+    const keyA = await stableMessageKey({ site: "claude", url: conv, text: "alpha", siteMessageId: "msg-a" });
+    const keyB = await stableMessageKey({ site: "claude", url: conv, text: "beta", siteMessageId: "msg-b" });
+    const idLess = await stableMessageKey({ site: "claude", url: conv, text: "only once", occurrence: 0 });
+    const twin = await stableMessageKey({ site: "claude", url: conv, text: "only once", occurrence: 1 });
+    expect(keyA).toBe("claude\u001fmsg-a");
+    expect(keyB).toBe("claude\u001fmsg-b");
+    expect(idLess.slice(0, 24)).toBe(twin.slice(0, 24));
+    const parts = idLess.split("\u001f");
+    expect(parts[0]).toBe("claude");
+    expect(parts[1]).toBe("/chat/11111111-2222-4333-8444-555555555555");
+    expect(parts[2]).toMatch(/^[0-9a-f]{64}$/);
+    expect(parts[3]).toBe("0");
+    expect(twin).not.toBe(idLess);
+    const posts = new PostStore("two-messages");
+    const rawStore = new RawStore({ base, token, queue: new RawQueue(indexedDB, () => Date.now(), "two-raw") });
+    const api = new CtxApi({ base, token, sleep: async () => undefined, attempts: 1 });
+    const settings = { ...DEFAULT_SETTINGS, credential: token, serverUrl: base, thread: "two-room", layerId: "", scope: "" as const };
+    const before = ingestCount(await (await fetch(`${control}/seen`)).json());
+    const post = (messageKey: string, raw: string) =>
+      sendApprovedPost(
+        settings,
+        { raw, approved: `${raw} summary`, role: "user", extId: "ignored", externalId: messageKey, messageKey, site: "claude", path: "/chat/11111111-2222-4333-8444-555555555555", index: 0 },
+        { api, raw: rawStore, posts },
+      );
+    expect((await post(keyA, "alpha")).kind).toBe("posted");
+    expect((await post(keyB, "beta")).kind).toBe("posted");
+    const seen = (await (await fetch(`${control}/seen`)).json()) as { bodies?: { path: string; body: Record<string, unknown> }[] };
+    const ids = (seen.bodies ?? []).filter((row) => row.path === "/ingest").map((row) => String(row.body.external_id));
+    const fresh = ids.slice(ids.length - (ingestCount(seen) - before));
+    expect(fresh).toHaveLength(2);
+    expect(new Set(fresh).size).toBe(2);
+    expect(fresh.every((id) => /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id))).toBe(true);
+    expect(fresh.some((id) => keyA.startsWith(id) || keyB.startsWith(id))).toBe(false);
+  });
+
+  it("rekeys an id-less job when /new becomes a conversation, and cancel sends nothing", async () => {
+    const posts = new PostStore("rekey-new");
+    const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).includes("/ingest") || String(input).includes("/v1/save")) throw new Error("down");
+      return fetch(input, init);
+    }) as typeof fetch;
+    const rawStore = new RawStore({ base, token, fetchImpl, queue: new RawQueue(indexedDB, () => Date.now(), "rekey-raw") });
+    const api = new CtxApi({ base, token, fetchImpl, sleep: async () => undefined, attempts: 1 });
+    const settings = { ...DEFAULT_SETTINGS, credential: token, serverUrl: base, thread: "rekey-room", layerId: "", scope: "" as const };
+    const from = await stableMessageKey({ site: "claude", url: "https://claude.ai/new", text: "Hello", occurrence: 0 });
+    const to = await stableMessageKey({ site: "claude", url: "https://claude.ai/chat/11111111-2222-4333-8444-555555555555", text: "Hello", occurrence: 0 });
+    expect(from).not.toBe(to);
+    const before = ingestCount(await (await fetch(`${control}/seen`)).json());
+    expect((await sendApprovedPost(
+      settings,
+      { raw: "Hello", approved: "Hello summary", role: "user", extId: "x", externalId: from, messageKey: from, pageId: "tab-1", site: "claude", path: "/new", index: 0 },
+      { api, raw: rawStore, posts },
+    )).kind).toBe("queued");
+    expect(await posts.rekey({ site: "claude", fromPath: "/new", toPath: "/chat/11111111-2222-4333-8444-555555555555", pageId: "tab-1" })).toBe(1);
+    expect((await posts.list())[0]?.messageKey).toBe(to);
+    expect((await cancelQueuedJob(posts, to)).kind).toBe("canceled");
+    expect(await posts.waiting()).toEqual([]);
+    expect((await cancelQueuedJob(posts, from)).kind).toBe("not_found");
+    expect(ingestCount(await (await fetch(`${control}/seen`)).json()) - before).toBe(0);
   });
 
   it("treats a trailing newline and a shifted position as the same message", async () => {

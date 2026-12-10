@@ -31,7 +31,14 @@ export interface PostJob {
   failReason: FailReason;
   /** When ingest returned 200. Already posted shows this, not the queue time. */
   sentAt: number | null;
+  /** Do not try this job again until then. Other jobs keep moving. */
+  nextAttemptAt?: number | null;
+  /** The tab that queued an id-less post, so a new-chat URL change rekeys only that tab. */
+  pageId?: string;
 }
+
+/** How long a retrying job waits before the flush tries it again. */
+export const POST_BACKOFF_MS = 30_000;
 
 export type StepOutcome =
   | { type: "done"; job: PostJob }
