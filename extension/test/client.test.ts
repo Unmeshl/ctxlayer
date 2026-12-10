@@ -80,7 +80,7 @@ describe("ctxlayer client", () => {
       }),
     };
     const settings: Settings = { ...DEFAULT_SETTINGS, credential: TOKEN, serverUrl: "http://127.0.0.1:9", thread: "room-1", deviceId: "dev", layerId: "user:ada", scope: "personal" };
-    await sendApprovedPost(settings, { raw, approved, role: "assistant", extId: "e1", externalId: "ext-1" }, { api, raw: rawStore as unknown as Pick<RawStore, "saveNow" | "makePointer">, posts: new PostStore(indexedDB, "client-posts") });
+    await sendApprovedPost(settings, { raw, approved, role: "assistant", extId: "e1", externalId: "ext-1" }, { api, raw: rawStore as unknown as Pick<RawStore, "saveNow" | "makePointer">, posts: new PostStore("client-posts") });
     expect(saved).toEqual([raw]);
     expect(ingest).not.toContain(tail);
     const payload = JSON.parse(ingest) as Record<string, unknown>;

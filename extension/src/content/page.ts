@@ -12,12 +12,13 @@ import type { SiteId, SiteSelectors } from "../shared/types";
 interface TrackedPost {
   index: number;
   path: string;
-  status: "waiting" | "failed" | "expired";
+  status: "waiting" | "failed" | "expired" | "posted";
   externalId: string;
   queuedAt: number;
   room: string;
   failReason: "" | "rejected" | "forbidden";
   summary: string;
+  postedAt?: number | null;
 }
 
 interface PageStatus {
@@ -40,6 +41,7 @@ export function startPage(site: SiteId, base: SiteSelectors): void {
   let selectors = base;
   let status: PageStatus = { enabled: false, room: "", agent: "", autoSave: false };
   const hosts = new Map<string, HTMLElement>();
+  let armed = false;
 
   chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     if (!message || typeof message !== "object") return;
@@ -51,6 +53,17 @@ export function startPage(site: SiteId, base: SiteSelectors): void {
       hosts.forEach((host) => host.remove());
       hosts.clear();
       status = { ...status, enabled: false };
+      sendResponse({ ok: true });
+      return;
+    }
+    if (message.type === "enable") {
+      void chrome.runtime.sendMessage({ type: "page-status", site }).then((next: PageStatus) => {
+        status = next ?? status;
+        activeRoom = status.room || "";
+        if (next?.selectors) selectors = next.selectors;
+        if (!status.enabled) return;
+        arm();
+      });
       sendResponse({ ok: true });
       return;
     }
@@ -76,13 +89,21 @@ export function startPage(site: SiteId, base: SiteSelectors): void {
     activeRoom = status.room || "";
     if (next?.selectors) selectors = next.selectors;
     if (!status.enabled) return;
+    arm();
+  });
+
+  function arm(): void {
     const draw = () => mount(site, selectors, status, hosts);
     draw();
+    if (armed) return;
+    armed = true;
+    const box = findComposer(document, selectors);
+    const watch = box?.parentElement ?? document.body;
     const observer = new MutationObserver(() => schedule(draw));
-    observer.observe(document.documentElement, { childList: true, subtree: true });
+    observer.observe(watch, { childList: true, subtree: true });
     window.addEventListener("resize", () => schedule(draw));
     document.addEventListener("scroll", () => schedule(draw), true);
-  });
+  }
 }
 
 let scheduled = 0;
@@ -148,7 +169,7 @@ function mountPost(site: SiteId, status: PageStatus, message: ChatMessage, hosts
     pill.addEventListener("click", () => void openPost(host!.shadowRoot!, site, status, message, 0));
   }
   const matches = (status.posts ?? []).filter((job) => job.index === message.index && job.path === location.pathname);
-  const tracked = matches.find((job) => job.status !== "expired") ?? matches[0];
+  const tracked = matches.find((job) => job.status !== "posted" && job.status !== "expired") ?? matches.find((job) => job.status === "posted") ?? matches[0];
   const pill = host.shadowRoot?.querySelector(".pbtn");
   if (pill) paintTrackedPill(pill, tracked);
   if (message.actionRow) {
@@ -230,6 +251,7 @@ async function openInsert(root: ShadowRoot, selectors: SiteSelectors): Promise<v
   const doInsert = smallButton("Insert", true, () => {
     insertAtCaret(composer, draft.text);
     pop.close();
+    void chrome.runtime.sendMessage({ type: "inserted" });
     toast(root, `Inserted ${draft.text.length} characters. Review, then send.`, () => {
       const outcome = undoInsert(composer, draft.text);
       if (outcome === "edited") toast(root, "Can’t undo, you’ve edited it.");
@@ -238,14 +260,17 @@ async function openInsert(root: ShadowRoot, selectors: SiteSelectors): Promise<v
   });
   pop.footer.append(counter, smallButton("Cancel", false, () => pop.close()), doInsert);
   box.focus();
-  root.addEventListener("keydown", function onKey(event: Event) {
+  const onKey = (event: Event) => {
     const key = event as KeyboardEvent;
-    if (key.key === "Escape") {
-      pop.close();
-      root.removeEventListener("keydown", onKey);
-    }
+    if (key.key === "Escape") pop.close();
     if (key.key === "Enter" && (key.ctrlKey || key.metaKey)) doInsert.click();
-  });
+  };
+  root.addEventListener("keydown", onKey);
+  const close = pop.close;
+  pop.close = () => {
+    root.removeEventListener("keydown", onKey);
+    close();
+  };
 }
 
 async function openPost(root: ShadowRoot, site: SiteId, status: PageStatus, message: ChatMessage, generation: number): Promise<void> {
@@ -371,7 +396,7 @@ async function openPost(root: ShadowRoot, site: SiteId, status: PageStatus, mess
     }
     if (sent?.kind === "queued") {
         paintWaiting(pill);
-        toast(root, waitingToast(result.room || status.room), { icon: "none", action: { label: POST_COPY.cancelPost, onClick: () => void cancelQueued(root, result.externalId ?? "", pill) } });
+        toast(root, waitingToast(result.room || status.room), { icon: "none", action: { label: POST_COPY.cancelPost, onClick: () => void cancelQueued(root, result.externalId ?? "", pill, result.room || status.room) } });
         return;
       }
       if (sent?.kind === "failed") {
@@ -606,7 +631,16 @@ function paintFailed(pill: Element | null, expired: boolean): void {
 function paintTrackedPill(pill: Element, tracked: TrackedPost | undefined): void {
   if (!tracked) return;
   if (tracked.status === "waiting") paintWaiting(pill);
+  else if (tracked.status === "posted") paintPosted(pill, tracked.postedAt ?? tracked.queuedAt);
   else paintFailed(pill, tracked.status === "expired");
+}
+
+function paintPosted(pill: Element | null, at: number | null | undefined): void {
+  if (!(pill instanceof HTMLElement) || at == null) return;
+  pill.classList.remove("warn", "danger", "busy");
+  pill.classList.add("done");
+  const when = new Date(at).toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" });
+  pill.replaceChildren(checkIcon(), document.createTextNode(`Posted ${when}`));
 }
 
 function openWaiting(root: ShadowRoot, room: string, key: string, queuedAt: number): void {
@@ -616,7 +650,7 @@ function openWaiting(root: ShadowRoot, room: string, key: string, queuedAt: numb
   pop.footer.append(
     smallButton(POST_COPY.cancelPost, false, () => {
       pop.close();
-      void cancelQueued(root, key, pill);
+      void cancelQueued(root, key, pill, room);
     }),
     smallButton(POST_COPY.keepWaiting, true, () => pop.close()),
   );
@@ -629,7 +663,7 @@ function openFailed(root: ShadowRoot, room: string, key: string, reason: "reject
   pop.footer.append(
     smallButton(POST_COPY.cancelPost, false, () => {
       pop.close();
-      void cancelQueued(root, key, pill);
+      void cancelQueued(root, key, pill, room);
     }),
     smallButton(POST_COPY.tryAgain, true, () => {
       pop.close();
@@ -655,8 +689,13 @@ function openExpired(root: ShadowRoot, site: SiteId, status: PageStatus, message
   );
 }
 
-async function cancelQueued(root: ShadowRoot, key: string, pill: Element | null): Promise<void> {
-  await chrome.runtime.sendMessage({ type: "cancel-post", key });
+async function cancelQueued(root: ShadowRoot, key: string, pill: Element | null, room = ""): Promise<void> {
+  const result = (await chrome.runtime.sendMessage({ type: "cancel-post", key })) as { kind?: string; at?: number | null };
+  if (result?.kind === "already_posted") {
+    paintPosted(pill, result.at);
+    toast(root, postedToast(room));
+    return;
+  }
   restorePill(pill, { room: "" } as PageStatus);
   toast(root, POST_COPY.canceledToast, { icon: "none" });
 }

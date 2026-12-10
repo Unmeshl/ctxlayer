@@ -1,15 +1,8 @@
 import type { PostJob } from "./job";
+import { withQueueLock } from "./lock";
 
-const DB_NAME = "ctxlayer-posts";
-const DB_VERSION = 2;
-const JOBS = "jobs";
-const ENDS = "ends";
-export const CLAIM_LEASE_MS = 2 * 60 * 1000;
 /** How long a finished job stays visible to settle. A few minutes. */
 export const TERMINAL_TTL_MS = 5 * 60 * 1000;
-
-/** One id per service-worker lifetime. A new worker gets a new id, so a dead flush's lease is not live. */
-export const FLUSH_INSTANCE_ID = crypto.randomUUID();
 
 export interface JobEnd {
   key: string;
@@ -18,195 +11,139 @@ export interface JobEnd {
   until: number;
 }
 
-export class PostStore {
-  private chain: Promise<unknown> = Promise.resolve();
+interface Bag {
+  get(keys: string[]): Promise<Record<string, unknown>>;
+  set(items: Record<string, unknown>): Promise<void>;
+}
 
-  constructor(
-    private readonly factory: IDBFactory = indexedDB,
-    readonly dbName: string = DB_NAME,
-  ) {}
+/**
+ * The post queue and its terminal records live in chrome.storage.local.
+ * Pass a bag in tests. Two stores with the same name share that bag.
+ */
+export class PostStore {
+  private readonly bag: Bag;
+  private readonly queueKey: string;
+  private readonly endsKey: string;
+
+  constructor(name = "ctxlayer", bag?: Bag) {
+    this.queueKey = `${name}.queue`;
+    this.endsKey = `${name}.jobEnds`;
+    this.bag = bag ?? defaultBag(name);
+  }
 
   list(): Promise<PostJob[]> {
-    return this.lock(() => this.readAll());
-  }
-
-  get(key: string): Promise<PostJob | null> {
-    return this.lock(async () => (await this.readAll()).find((job) => job.key === key) ?? null);
-  }
-
-  put(job: PostJob): Promise<void> {
-    return this.lock(async () => {
-      const db = await openDb(this.factory, this.dbName);
-      try {
-        await txDone(db, [JOBS], (tx) => request(tx.objectStore(JOBS).put(job)));
-      } finally {
-        db.close();
-      }
-    });
-  }
-
-  remove(key: string): Promise<void> {
-    return this.lock(async () => {
-      const db = await openDb(this.factory, this.dbName);
-      try {
-        await txDone(db, [JOBS], (tx) => request(tx.objectStore(JOBS).delete(key)));
-      } finally {
-        db.close();
-      }
-    });
+    return this.readJobs();
   }
 
   waiting(): Promise<PostJob[]> {
-    return this.list().then((jobs) => jobs.filter((job) => job.status === "waiting").sort((a, b) => a.enqueuedAt - b.enqueuedAt));
+    return this.readJobs().then((jobs) => jobs.filter((job) => job.status === "waiting").sort((a, b) => a.enqueuedAt - b.enqueuedAt));
+  }
+
+  get(key: string): Promise<PostJob | null> {
+    return this.readJobs().then((jobs) => jobs.find((job) => job.key === key) ?? null);
+  }
+
+  put(job: PostJob): Promise<void> {
+    return this.writeJobs((jobs) => {
+      const rest = jobs.filter((item) => item.key !== job.key);
+      rest.push(job);
+      return rest;
+    });
+  }
+
+  /** Record a job the user approved. A waiting job is left as it is. A sent job is not created again. */
+  async ensureWaiting(job: PostJob): Promise<PostJob | null> {
+    const end = await this.endOf(job.key);
+    if (end?.outcome === "sent" || end?.outcome === "canceled") return null;
+    const existing = await this.get(job.key);
+    if (existing?.status === "waiting") return existing;
+    const next: PostJob = existing?.status === "failed"
+      ? { ...existing, status: "waiting", failReason: "" }
+      : { ...job, status: "waiting", failReason: "" };
+    await this.put(next);
+    return next;
   }
 
   /**
-   * Record a job the user approved. A waiting or leased job is left as it is,
-   * so a second confirm cannot clear the claim and send it again.
+   * Remember how a job ended. A canceled record is never replaced.
+   * Sent and canceled remove the job. Expired keeps it so the pill can still show it, but it is not waiting.
    */
-  ensureWaiting(job: PostJob): Promise<PostJob> {
-    return this.lock(async () => {
-      const db = await openDb(this.factory, this.dbName);
-      try {
-        return await txDone(db, [JOBS], async (tx) => {
-          const jobs = tx.objectStore(JOBS);
-          const existing = await request<PostJob | undefined>(jobs.get(job.key));
-          if (existing && existing.status === "waiting") return existing;
-          const next: PostJob = existing && existing.status === "failed"
-            ? { ...existing, status: "waiting", failReason: "", claimedAt: null, claimId: null }
-            : { ...job, status: "waiting", failReason: "", claimedAt: null, claimId: null };
-          await request(jobs.put(next));
-          return next;
-        });
-      } finally {
-        db.close();
-      }
-    });
-  }
-
-  /**
-   * Take the job for this flush. One readwrite transaction reads the lease and writes it,
-   * so two stores cannot both win. A lease held by this service worker and younger than
-   * two minutes is left alone. A lease from any other worker id is already dead.
-   */
-  claim(key: string, now: number, leaseMs = CLAIM_LEASE_MS, ownerId = FLUSH_INSTANCE_ID): Promise<PostJob | null> {
-    return this.lock(async () => {
-      const db = await openDb(this.factory, this.dbName);
-      try {
-        return await txDone(db, [JOBS], async (tx) => {
-          const jobs = tx.objectStore(JOBS);
-          const job = await request<PostJob | undefined>(jobs.get(key));
-          if (!job || job.status !== "waiting") return null;
-          if (leaseHeld(job, now, leaseMs, ownerId)) return null;
-          const claimed = { ...job, claimedAt: now, claimId: ownerId };
-          await request(jobs.put(claimed));
-          return claimed;
-        });
-      } finally {
-        db.close();
-      }
-    });
-  }
-
-  /** Remember how a job ended, then delete it. Settle reads this instead of treating a missing job as posted. */
-  complete(key: string, outcome: JobEnd["outcome"], at: number | null, now = Date.now()): Promise<void> {
-    return this.lock(async () => {
-      const db = await openDb(this.factory, this.dbName);
-      try {
-        await txDone(db, [JOBS, ENDS], async (tx) => {
-          const jobs = tx.objectStore(JOBS);
-          const ends = tx.objectStore(ENDS);
-          const prior = await request<JobEnd | undefined>(ends.get(key));
-          if (!prior || prior.until <= now || outcome === "sent" || prior.outcome !== "sent") {
-            const end: JobEnd = { key, outcome, at: outcome === "sent" ? at : null, until: now + TERMINAL_TTL_MS };
-            await request(ends.put(end));
-          }
-          await request(jobs.delete(key));
-        });
-      } finally {
-        db.close();
-      }
-    });
+  async complete(key: string, outcome: JobEnd["outcome"], at: number | null, now = Date.now()): Promise<void> {
+    const ends = await this.readEnds();
+    const prior = ends.find((item) => item.key === key && item.until > now);
+    const keepCanceled = prior?.outcome === "canceled" && outcome !== "canceled";
+    if (!keepCanceled) {
+      const next = ends.filter((item) => item.key !== key || item.until <= now);
+      next.push({ key, outcome, at: outcome === "sent" ? at : null, until: now + TERMINAL_TTL_MS });
+      await this.writeEnds(next);
+    }
+    if (outcome === "expired") {
+      await this.writeJobs((jobs) => jobs.map((job) => (job.key === key ? { ...job, status: "expired" as const } : job)));
+      return;
+    }
+    await this.writeJobs((jobs) => jobs.filter((job) => job.key !== key));
   }
 
   endOf(key: string, now = Date.now()): Promise<JobEnd | null> {
-    return this.lock(async () => {
-      const db = await openDb(this.factory, this.dbName);
-      try {
-        return await txDone(db, [ENDS], async (tx) => {
-          const ends = tx.objectStore(ENDS);
-          const row = await request<JobEnd | undefined>(ends.get(key));
-          if (!row || row.until <= now) return null;
-          return row;
-        });
-      } finally {
-        db.close();
-      }
-    });
+    return this.readEnds().then((ends) => ends.find((item) => item.key === key && item.until > now) ?? null);
   }
 
-  private lock<T>(fn: () => Promise<T>): Promise<T> {
-    const run = this.chain.then(fn, fn);
-    this.chain = run.then(
-      () => undefined,
-      () => undefined,
-    );
-    return run;
+  /** Cancel under the caller's lock. Already accepted by the server stays sent. */
+  async cancel(key: string): Promise<"canceled" | "already_posted"> {
+    const end = await this.endOf(key);
+    if (end?.outcome === "sent") return "already_posted";
+    const job = await this.get(key);
+    if (!job) return "canceled";
+    await this.complete(key, "canceled", null);
+    return "canceled";
   }
 
-  private async readAll(): Promise<PostJob[]> {
-    const db = await openDb(this.factory, this.dbName);
-    try {
-      return await txDone(db, [JOBS], (tx) => request<PostJob[]>(tx.objectStore(JOBS).getAll()));
-    } finally {
-      db.close();
-    }
+  private async readJobs(): Promise<PostJob[]> {
+    const bag = await this.bag.get([this.queueKey]);
+    const value = bag[this.queueKey];
+    return Array.isArray(value) ? (value as PostJob[]) : [];
+  }
+
+  private async writeJobs(change: (jobs: PostJob[]) => PostJob[]): Promise<void> {
+    const jobs = change(await this.readJobs());
+    await this.bag.set({ [this.queueKey]: jobs });
+  }
+
+  private async readEnds(): Promise<JobEnd[]> {
+    const bag = await this.bag.get([this.endsKey]);
+    const value = bag[this.endsKey];
+    return Array.isArray(value) ? (value as JobEnd[]) : [];
+  }
+
+  private async writeEnds(ends: JobEnd[]): Promise<void> {
+    await this.bag.set({ [this.endsKey]: ends });
   }
 }
 
-function openDb(factory: IDBFactory, name: string): Promise<IDBDatabase> {
-  return new Promise((resolve, reject) => {
-    const req = factory.open(name, DB_VERSION);
-    req.onupgradeneeded = () => {
-      const db = req.result;
-      if (!db.objectStoreNames.contains(JOBS)) db.createObjectStore(JOBS, { keyPath: "key" });
-      if (!db.objectStoreNames.contains(ENDS)) db.createObjectStore(ENDS, { keyPath: "key" });
-    };
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error ?? new Error("posts-open"));
-  });
+export { withQueueLock };
+
+function defaultBag(name: string): Bag {
+  const local = (globalThis as { chrome?: { storage?: { local?: { get: Bag["get"]; set: Bag["set"] } } } }).chrome?.storage?.local;
+  if (local) return local;
+  return memoryBag(name);
 }
 
-function request<T>(idb: IDBRequest<T>): Promise<T> {
-  return new Promise((resolve, reject) => {
-    idb.onsuccess = () => resolve(idb.result);
-    idb.onerror = () => reject(idb.error ?? new Error("posts-req"));
-  });
-}
+/** Shared in-memory bag for tests. Same name, same jobs, including a second store after "reload". */
+const memoryBags = new Map<string, Record<string, unknown>>();
 
-function leaseHeld(job: PostJob, now: number, leaseMs: number, ownerId: string): boolean {
-  return job.claimId === ownerId && typeof job.claimedAt === "number" && now - job.claimedAt < leaseMs;
-}
-
-function txDone<T>(db: IDBDatabase, stores: string[], fn: (tx: IDBTransaction) => Promise<T>): Promise<T> {
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(stores, "readwrite");
-    let value: T;
-    let settled = false;
-    let completed = false;
-    const fail = (error: unknown) => reject(error);
-    fn(tx).then(
-      (next) => {
-        value = next;
-        settled = true;
-        if (completed) resolve(value);
-      },
-      fail,
-    );
-    tx.oncomplete = () => {
-      completed = true;
-      if (settled) resolve(value);
-    };
-    tx.onerror = () => fail(tx.error ?? new Error("posts-tx"));
-  });
+export function memoryBag(name: string): Bag {
+  const host = globalThis as { __ctxlayerBags?: Map<string, Record<string, unknown>> };
+  const bags = (host.__ctxlayerBags ??= memoryBags);
+  const data = bags.get(name) ?? {};
+  bags.set(name, data);
+  return {
+    async get(keys) {
+      const out: Record<string, unknown> = {};
+      for (const key of keys) if (key in data) out[key] = data[key];
+      return out;
+    },
+    async set(items) {
+      Object.assign(data, items);
+    },
+  };
 }

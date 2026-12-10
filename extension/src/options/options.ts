@@ -113,9 +113,7 @@ function paint(p: OptionsPayload): void {
   const auto = $<HTMLButtonElement>("autosave");
   auto.setAttribute("aria-checked", String(p.autoSave));
   auto.disabled = !p.signedIn;
-  $("auto-help").textContent = p.autoSave
-    ? "On. When on, you still see a short preview before anything is posted."
-    : "Off. When on, you still see a short preview before anything is posted.";
+  $("auto-help").textContent = "Off. When on, you still see a short preview before anything is posted.";
 }
 
 function wireRoom(): void {

@@ -1,7 +1,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { CtxApi } from "../src/api/client";
-import { flushPostJobs, sendApprovedPost, settleReportedPost } from "../src/background/actions";
+import { cancelQueuedJob, flushPostJobs, sendApprovedPost, settleReportedPost } from "../src/background/actions";
 import { probeServer } from "../src/domain/connection";
 import { postSurface } from "../src/posts/job";
 import { PostStore } from "../src/posts/store";
@@ -202,8 +202,8 @@ describe("extension client against real http_server.py and mockctx", () => {
 
   it("two concurrent flushes ingest one waiting job once", async () => {
     const name = "flight-posts";
-    const first = new PostStore(indexedDB, name);
-    const second = new PostStore(indexedDB, name);
+    const first = new PostStore( name);
+    const second = new PostStore( name);
     await first.put({
       key: "flight-ext",
       externalId: "flight-ext",
@@ -224,8 +224,6 @@ describe("extension client against real http_server.py and mockctx", () => {
       pointer: null,
       status: "waiting",
       failReason: "",
-      claimedAt: null,
-      claimId: null,
       sentAt: null,
     });
     const rawStore = new RawStore({ base, token, queue: new RawQueue(indexedDB, () => Date.now(), "flight-raw") });
@@ -242,8 +240,8 @@ describe("extension client against real http_server.py and mockctx", () => {
 
   it("confirm overlapping a flush, and a double confirm, each ingest once", async () => {
     const name = "confirm-flight";
-    const left = new PostStore(indexedDB, name);
-    const right = new PostStore(indexedDB, name);
+    const left = new PostStore( name);
+    const right = new PostStore( name);
     const job = {
       key: "confirm-ext",
       externalId: "confirm-ext",
@@ -282,8 +280,8 @@ describe("extension client against real http_server.py and mockctx", () => {
     expect(ingestCount(await (await fetch(`${control}/seen`)).json()) - before).toBe(1);
 
     const againName = "confirm-twice";
-    const a = new PostStore(indexedDB, againName);
-    const b = new PostStore(indexedDB, againName);
+    const a = new PostStore( againName);
+    const b = new PostStore( againName);
     const second = { ...input, raw: "second raw", approved: "second summary", extId: "twice", externalId: "twice-ext" };
     const mid = ingestCount(await (await fetch(`${control}/seen`)).json());
     const [firstConfirm, secondConfirm] = await Promise.all([
@@ -293,6 +291,15 @@ describe("extension client against real http_server.py and mockctx", () => {
     expect(firstConfirm.kind).toBe("posted");
     expect(secondConfirm.kind).toBe("posted");
     expect(ingestCount(await (await fetch(`${control}/seen`)).json()) - mid).toBe(1);
+
+    const fiveName = "confirm-five";
+    const five = { ...input, raw: "five raw", approved: "five summary", extId: "five", externalId: "five-ext" };
+    const fiveBefore = ingestCount(await (await fetch(`${control}/seen`)).json());
+    const fiveResults = await Promise.all(
+      [0, 1, 2, 3, 4].map(() => sendApprovedPost(settings, five, { api, raw: rawStore, posts: new PostStore(fiveName) })),
+    );
+    expect(fiveResults.every((result) => result.kind === "posted")).toBe(true);
+    expect(ingestCount(await (await fetch(`${control}/seen`)).json()) - fiveBefore).toBe(1);
   });
 
   it("ingests a confirm that arrives during a flush, and resolves that confirm as posted", async () => {
@@ -314,7 +321,7 @@ describe("extension client against real http_server.py and mockctx", () => {
       }
       return fetch(input, init);
     }) as typeof fetch;
-    const posts = new PostStore(indexedDB, "confirm-during-flush");
+    const posts = new PostStore( "confirm-during-flush");
     const rawStore = new RawStore({ base, token, fetchImpl, queue: new RawQueue(indexedDB, () => Date.now(), "confirm-during-raw") });
     const api = new CtxApi({ base, token, fetchImpl, sleep: async () => undefined, attempts: 1 });
     const settings = { ...DEFAULT_SETTINGS, credential: token, serverUrl: base, thread: "during-room", layerId: "", scope: "" as const };
@@ -352,7 +359,7 @@ describe("extension client against real http_server.py and mockctx", () => {
 
   it("queues a post while the server is unreachable and ingests it once after flush", async () => {
     let up = false;
-    const posts = new PostStore(indexedDB, "queued-post");
+    const posts = new PostStore( "queued-post");
     const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
       if (!up) throw new TypeError("down");
       return fetch(input, init);
@@ -381,50 +388,139 @@ describe("extension client against real http_server.py and mockctx", () => {
     expect(postSurface({ ingested: true, job: null })).toBe("already");
   });
 
-  it("reclaims a dead worker's lease and posts without waiting out the two minutes", async () => {
-    const posts = new PostStore(indexedDB, "dead-lease");
-    const now = Date.now();
+  it("cancel during a slow ingest is already posted, and cancel before ingest is not sent", async () => {
+    const posts = new PostStore("slow-cancel");
+    const other = new PostStore("slow-cancel");
+    let ingestStarted: () => void = () => undefined;
+    const started = new Promise<void>((resolve) => {
+      ingestStarted = resolve;
+    });
+    const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).includes("/ingest")) {
+        ingestStarted();
+        await new Promise((resolve) => setTimeout(resolve, 700));
+      }
+      return fetch(input, init);
+    }) as typeof fetch;
     await posts.put({
-      key: "dead-ext",
-      externalId: "dead-ext",
-      extId: "dead",
-      thread: "dead-room",
+      key: "slow-ext",
+      externalId: "slow-ext",
+      extId: "slow",
+      thread: "slow-room",
       role: "user",
-      raw: "dead raw",
-      summary: "dead summary",
+      raw: "slow raw",
+      summary: "slow summary",
+      scope: "",
+      layerId: "",
+      site: "claude",
+      path: "/chat",
+      index: 8,
+      generation: 0,
+      enqueuedAt: Date.now(),
+      phase: "save",
+      localId: null,
+      pointer: null,
+      status: "waiting",
+      failReason: "",
+      sentAt: null,
+    });
+    const rawStore = new RawStore({ base, token, fetchImpl, queue: new RawQueue(indexedDB, () => Date.now(), "slow-raw") });
+    const api = new CtxApi({ base, token, fetchImpl, sleep: async () => undefined, attempts: 1 });
+    const settings = { ...DEFAULT_SETTINGS, credential: token, serverUrl: base, thread: "slow-room", layerId: "", scope: "" as const };
+    const before = ingestCount(await (await fetch(`${control}/seen`)).json());
+    const flushP = flushPostJobs(settings, { api, raw: rawStore, posts });
+    await started;
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    const raced = await cancelQueuedJob(other, "slow-ext");
+    await flushP;
+    expect(raced.kind).toBe("already_posted");
+    if (raced.kind === "already_posted") expect(raced.at).toEqual(expect.any(Number));
+    expect(ingestCount(await (await fetch(`${control}/seen`)).json()) - before).toBe(1);
+
+    const early = new PostStore("early-cancel");
+    await early.put({
+      key: "early-ext",
+      externalId: "early-ext",
+      extId: "early",
+      thread: "early-room",
+      role: "user",
+      raw: "early raw",
+      summary: "early summary",
+      scope: "",
+      layerId: "",
+      site: "claude",
+      path: "/chat",
+      index: 9,
+      generation: 0,
+      enqueuedAt: Date.now(),
+      phase: "save",
+      localId: null,
+      pointer: null,
+      status: "waiting",
+      failReason: "",
+      sentAt: null,
+    });
+    const earlyRaw = new RawStore({ base, token, queue: new RawQueue(indexedDB, () => Date.now(), "early-raw") });
+    const earlyApi = new CtxApi({ base, token, sleep: async () => undefined, attempts: 1 });
+    const earlySettings = { ...settings, thread: "early-room" };
+    const mid = ingestCount(await (await fetch(`${control}/seen`)).json());
+    const canceled = await cancelQueuedJob(early, "early-ext");
+    await early.complete("early-ext", "sent", 1);
+    expect((await early.endOf("early-ext"))?.outcome).toBe("canceled");
+    const report = await flushPostJobs(earlySettings, { api: earlyApi, raw: earlyRaw, posts: early });
+    expect(canceled.kind).toBe("canceled");
+    expect(report.sent).toHaveLength(0);
+    expect(ingestCount(await (await fetch(`${control}/seen`)).json()) - mid).toBe(0);
+  });
+
+  it("records an expired job and keeps a sent job after a new store opens", async () => {
+    const posts = new PostStore("expire-keep");
+    const enqueuedAt = Date.now() - 25 * 60 * 60 * 1000;
+    await posts.put({
+      key: "old-ext",
+      externalId: "old-ext",
+      extId: "old",
+      thread: "old-room",
+      role: "user",
+      raw: "old raw",
+      summary: "old summary",
       scope: "",
       layerId: "",
       site: "claude",
       path: "/chat",
       index: 1,
       generation: 0,
-      enqueuedAt: now,
+      enqueuedAt,
       phase: "save",
       localId: null,
       pointer: null,
       status: "waiting",
       failReason: "",
-      claimedAt: now,
-      claimId: "dead-worker",
       sentAt: null,
     });
-    const rawStore = new RawStore({ base, token, queue: new RawQueue(indexedDB, () => Date.now(), "dead-raw") });
+    const rawStore = new RawStore({ base, token, queue: new RawQueue(indexedDB, () => Date.now(), "old-raw") });
     const api = new CtxApi({ base, token, sleep: async () => undefined, attempts: 1 });
-    const settings = { ...DEFAULT_SETTINGS, credential: token, serverUrl: base, thread: "dead-room", layerId: "", scope: "" as const };
+    const settings = { ...DEFAULT_SETTINGS, credential: token, serverUrl: base, thread: "old-room", layerId: "", scope: "" as const };
     const before = ingestCount(await (await fetch(`${control}/seen`)).json());
-    const started = Date.now();
-    const report = await flushPostJobs(settings, { api, raw: rawStore, posts });
-    const elapsed = Date.now() - started;
-    expect(elapsed).toBeLessThan(5000);
-    expect(report.sent).toHaveLength(1);
-    expect(report.sent[0]?.sentAt).toEqual(expect.any(Number));
-    const settled = await settleReportedPost("dead-ext", report, posts);
-    expect(settled).toEqual({ kind: "posted", duplicate: false, at: report.sent[0]?.sentAt ?? null });
-    expect(ingestCount(await (await fetch(`${control}/seen`)).json()) - before).toBe(1);
+    const report = await flushPostJobs(settings, { api, raw: rawStore, posts, now: Date.now() });
+    expect(report.expired).toHaveLength(1);
+    expect((await posts.endOf("old-ext"))?.outcome).toBe("expired");
+    expect(ingestCount(await (await fetch(`${control}/seen`)).json()) - before).toBe(0);
+
+    const kept = new PostStore("reload-sent");
+    await sendApprovedPost(
+      { ...settings, thread: "reload-room" },
+      { raw: "reload raw", approved: "reload summary", role: "user", extId: "reload", externalId: "reload-ext" },
+      { api, raw: new RawStore({ base, token, queue: new RawQueue(indexedDB, () => Date.now(), "reload-raw") }), posts: kept },
+    );
+    const reopened = new PostStore("reload-sent");
+    const end = await reopened.endOf("reload-ext");
+    expect(end?.outcome).toBe("sent");
+    expect(end?.at).toEqual(expect.any(Number));
   });
 
   it("settles a canceled job as canceled and does not ingest it", async () => {
-    const posts = new PostStore(indexedDB, "cancel-settle");
+    const posts = new PostStore( "cancel-settle");
     await posts.put({
       key: "cancel-ext",
       externalId: "cancel-ext",
@@ -445,8 +541,6 @@ describe("extension client against real http_server.py and mockctx", () => {
       pointer: null,
       status: "waiting",
       failReason: "",
-      claimedAt: null,
-      claimId: null,
       sentAt: null,
     });
     await posts.complete("cancel-ext", "canceled", null);

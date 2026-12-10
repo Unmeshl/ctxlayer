@@ -101,6 +101,9 @@ export interface PostedRecord {
   at: number;
   externalId: string;
   generation: number;
+  site?: string;
+  path?: string;
+  index?: number;
 }
 
 export function prunePosted(records: Record<string, PostedRecord>, now: number): Record<string, PostedRecord> {

@@ -20,6 +20,17 @@ async function boot(): Promise<void> {
   if (payload.kind === "success") window.setTimeout(() => window.close(), 600);
 }
 
+chrome.runtime.onMessage.addListener((message) => {
+  if (!message || typeof message !== "object" || message.type !== "inserted") return;
+  const success: PopupPayload = {
+    ...(model ?? { kind: "success", room: "", rooms: [], agent: "", host: "", updatedLabel: "", lastConnectedLabel: "", previewText: "" }),
+    kind: "success",
+  };
+  model = success;
+  paint(success);
+  window.setTimeout(() => window.close(), 600);
+});
+
 function paint(payload: PopupPayload): void {
   app.replaceChildren(renderPopup(payload));
   document.getElementById("primary")?.addEventListener("click", () => void onPrimary());

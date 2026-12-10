@@ -31,8 +31,6 @@ function job(over: Partial<PostJob> = {}): PostJob {
     pointer: null,
     status: "waiting",
     failReason: "",
-    claimedAt: null,
-    claimId: null,
     sentAt: null,
     ...over,
   };
@@ -40,11 +38,11 @@ function job(over: Partial<PostJob> = {}): PostJob {
 
 describe("queued post job", () => {
   it("cancel removes the job before ingest and does not delete the saved raw turn", async () => {
-    const posts = new PostStore(indexedDB, "cancel-posts");
+    const posts = new PostStore("cancel-posts");
     await posts.put(job({ phase: "ingest", localId: 4, pointer: {
       v: 1, store_id: "s", device_id: "d", thread: "room-1", msg_id_from: 4, msg_id_to: 4, sha256: "ab", scope: "personal", layer_id: "user:forge",
     } }));
-    await posts.remove("ext-1");
+    await posts.complete("ext-1", "canceled", null);
     let ingest = 0;
     let deletedRaw = 0;
     const report = await flushPostJobs(

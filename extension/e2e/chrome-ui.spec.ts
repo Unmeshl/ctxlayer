@@ -2,6 +2,60 @@ import { chromium, expect, test } from "@playwright/test";
 import path from "node:path";
 import { holdNextHasNew, startMock } from "./mock-server";
 
+test("the toolbar action popup measures 360px", async () => {
+  const extension = path.resolve("dist");
+  const context = await chromium.launchPersistentContext("", {
+    headless: false,
+    args: [
+      `--disable-extensions-except=${extension}`,
+      `--load-extension=${extension}`,
+      "--no-first-run",
+      "--no-sandbox",
+      "--disable-dev-shm-usage",
+      "--disable-features=DisableLoadExtensionCommandLineSwitch",
+    ],
+  });
+  try {
+    let worker = context.serviceWorkers()[0];
+    if (!worker) worker = await context.waitForEvent("serviceworker");
+    const extensionId = new URL(worker.url()).host;
+    const options = await context.newPage();
+    await options.goto(`chrome-extension://${extensionId}/options.html`);
+    await options.evaluate(() => {
+      const button = document.createElement("button");
+      button.id = "open-popup";
+      button.textContent = "Open popup";
+      button.addEventListener("click", () => {
+        void chrome.action.openPopup();
+      });
+      document.body.append(button);
+    });
+    await options.locator("#open-popup").click();
+    await options.waitForTimeout(400);
+    const box = await options.evaluate(() => {
+      const views = chrome.extension.getViews({ type: "popup" });
+      const view = views[0];
+      if (!view) return { views: views.length };
+      const doc = view.document;
+      return {
+        views: views.length,
+        inner: view.innerWidth,
+        outer: view.outerWidth,
+        html: doc.documentElement.getBoundingClientRect().width,
+        body: doc.body.getBoundingClientRect().width,
+        scroll: doc.documentElement.scrollWidth,
+        panel: doc.querySelector(".popup")?.getBoundingClientRect().width ?? 0,
+      };
+    });
+    console.log(`ACTION_POPUP_WIDTH ${JSON.stringify(box)}`);
+    expect(box.inner).toBe(360);
+    expect(box.html).toBe(360);
+    expect(box.body).toBe(360);
+  } finally {
+    await context.close();
+  }
+});
+
 test("popup is 360px, a failed retest shows one state, and a page without a composer has no pill", async () => {
   const mock = await startMock(8793);
   const extension = path.resolve("dist");

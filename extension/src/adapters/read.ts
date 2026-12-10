@@ -181,12 +181,17 @@ export function undoInsert(composer: HTMLElement, text: string): "removed" | "ed
     composer.dispatchEvent(new Event("input", { bubbles: true }));
     return "removed";
   }
-  const value = composer.textContent ?? "";
   const needle = block.trimEnd();
-  if (!value.includes(needle)) return "edited";
-  composer.textContent = value.replace(needle, "").replace(/\n\n\n/g, "\n\n");
-  composer.dispatchEvent(new InputEvent("input", { bubbles: true }));
-  return "removed";
+  for (const node of [...composer.childNodes]) {
+    if (!(node instanceof Text)) continue;
+    const text = node.textContent ?? "";
+    const bare = text.replace(/^\n+/, "").trimEnd();
+    if (bare !== needle) continue;
+    node.remove();
+    composer.dispatchEvent(new InputEvent("input", { bubbles: true }));
+    return "removed";
+  }
+  return "edited";
 }
 
 function textBefore(root: HTMLElement, node: Node, offset: number): string {

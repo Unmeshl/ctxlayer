@@ -27,10 +27,6 @@ export interface PostJob {
   pointer: RawPointer | null;
   status: PostStatus;
   failReason: FailReason;
-  /** Set inside the claim transaction. A lease younger than 2 minutes belongs to an in-flight flush. */
-  claimedAt: number | null;
-  /** Service worker that holds the lease. A different id means that worker is gone. */
-  claimId: string | null;
   /** When ingest returned 200. Already posted shows this, not the queue time. */
   sentAt: number | null;
 }
@@ -39,7 +35,8 @@ export type StepOutcome =
   | { type: "done"; job: PostJob }
   | { type: "waiting"; job: PostJob }
   | { type: "failed"; job: PostJob }
-  | { type: "expired"; job: PostJob };
+  | { type: "expired"; job: PostJob }
+  | { type: "canceled"; job: PostJob };
 
 export function postExpired(job: PostJob, now: number): boolean {
   return now - job.enqueuedAt >= MAX_AGE_MS;
@@ -58,6 +55,8 @@ export interface PostStepDeps {
   ingest: (job: PostJob) => Promise<void>;
   put: (job: PostJob) => Promise<void>;
   remove: (key: string, sentAt?: number | null) => Promise<void>;
+  /** Re-read under the queue lock. False means the job was canceled and must not be ingested. */
+  stillOpen?: (key: string) => Promise<boolean>;
 }
 
 /** Run the next unfinished steps. A network failure stops here. 401 and 403 mark the job failed and do not retry. */
@@ -65,7 +64,7 @@ export async function stepPost(job: PostJob, deps: PostStepDeps): Promise<StepOu
   if (job.status === "failed") return { type: "failed", job };
   if (job.status === "expired" || postExpired(job, deps.now)) {
     const expired = { ...job, status: "expired" as const };
-    await deps.put(expired);
+    await deps.remove(job.key, null);
     return { type: "expired", job: expired };
   }
   let current = job;
@@ -87,9 +86,10 @@ export async function stepPost(job: PostJob, deps: PostStepDeps): Promise<StepOu
       await deps.put(current);
     }
     if (current.phase === "ingest" && current.pointer) {
+      if (deps.stillOpen && !(await deps.stillOpen(current.key))) return { type: "canceled", job: current };
       await deps.ingest(current);
       const sentAt = Date.now();
-      const sent = { ...current, sentAt, claimedAt: null, claimId: null };
+      const sent = { ...current, sentAt };
       await deps.remove(current.key, sentAt);
       return { type: "done", job: sent };
     }
