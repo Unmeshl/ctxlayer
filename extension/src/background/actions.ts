@@ -2,7 +2,7 @@ import { CtxApi } from "../api/client";
 import { formatClock, formatInsert, type InsertDraft } from "../domain/format";
 import { messageExternalId } from "../domain/external-id";
 import { stepPost, type FailReason, type PostJob } from "../posts/job";
-import { dropJob, enqueue, finish, recordOf, withQueue, type PostStore, type QueueState } from "../posts/store";
+import { dropJob, enqueue, finish, liveJob, recordOf, withQueue, type PostStore, type QueueState } from "../posts/store";
 import type { RawStore, SaveInput } from "../raw/client";
 import { POST_CAP } from "../shared/settings";
 import type { Settings } from "../shared/types";
@@ -61,6 +61,8 @@ export async function sendApprovedPost(
     role: "user" | "assistant";
     extId: string;
     externalId: string;
+    messageKey?: string;
+    again?: boolean;
     site?: string;
     path?: string;
     index?: number;
@@ -73,66 +75,63 @@ export async function sendApprovedPost(
   if (!settings.thread) throw new Error("missing-thread");
   if (!input.approved.trim()) throw new Error("no-turns");
   const now = deps.now ?? Date.now();
-  const opened = await openExternalId(deps.posts, input);
-  const job: PostJob = {
-    key: opened.externalId,
-    externalId: opened.externalId,
-    extId: opened.externalId.slice(0, 24),
-    thread: settings.thread,
-    role: input.role,
-    raw: input.raw,
-    summary: input.approved,
-    scope: settings.scope,
-    layerId: settings.layerId,
-    site: input.site ?? "",
-    path: input.path ?? "",
-    index: input.index ?? 0,
-    generation: opened.generation,
-    enqueuedAt: now,
-    phase: "save",
-    localId: null,
-    pointer: null,
-    status: "waiting",
-    failReason: "",
-    sentAt: null,
-  };
+  const messageKey = input.messageKey ?? input.externalId;
   const stored = await withQueue(deps.posts, async (state) => {
+    const again = input.again === true;
+    const live = liveJob(state, messageKey);
+    if (live && !again) return live;
+    let generation = input.generation ?? 0;
+    let jobId = generation === 0 ? messageKey : input.externalId;
+    for (let step = 0; step < 8; step += 1) {
+      const rec = recordOf(state, jobId, now);
+      if (rec?.outcome === "sent" && !again) return null;
+      if (rec?.outcome === "canceled" || rec?.outcome === "sent") {
+        generation += 1;
+        jobId = await messageExternalId({
+          site: input.site ?? "",
+          path: input.path ?? "",
+          index: input.index ?? 0,
+          text: input.raw,
+          generation,
+        });
+        continue;
+      }
+      break;
+    }
+    const job: PostJob = {
+      key: jobId,
+      messageKey,
+      externalId: jobId,
+      extId: jobId.slice(0, 24),
+      thread: settings.thread,
+      role: input.role,
+      raw: input.raw,
+      summary: input.approved,
+      scope: settings.scope,
+      layerId: settings.layerId,
+      site: input.site ?? "",
+      path: input.path ?? "",
+      index: input.index ?? 0,
+      generation,
+      enqueuedAt: now,
+      phase: "save",
+      localId: null,
+      pointer: null,
+      status: "waiting",
+      failReason: "",
+      sentAt: null,
+    };
     dropExpiredSiblings(state, job);
     return enqueue(state, job, now);
   });
-  if (!stored) return settleReportedPost(job.key, { sent: [], failed: null, expired: [] }, deps.posts);
+  if (!stored) return settleReportedPost(messageKey, { sent: [], failed: null, expired: [] }, deps.posts);
   const report = await flushPostJobs(settings, deps);
   return settleReportedPost(stored.key, report, deps.posts);
 }
 
-/** A canceled job keeps its record. The next post of that message is a new id, so the old record cannot block it. */
-async function openExternalId(
-  posts: PostStore,
-  input: { externalId: string; raw: string; site?: string; path?: string; index?: number; generation?: number },
-): Promise<{ externalId: string; generation: number }> {
-  let generation = input.generation ?? 0;
-  let externalId = input.externalId;
-  for (let step = 0; step < 8; step += 1) {
-    const end = await posts.endOf(externalId);
-    if (end?.outcome !== "canceled") return { externalId, generation };
-    generation += 1;
-    externalId = await messageExternalId({
-      site: input.site ?? "",
-      path: input.path ?? "",
-      index: input.index ?? 0,
-      text: input.raw,
-      generation,
-    });
-  }
-  return { externalId, generation };
-}
-
-export async function cancelQueuedJob(posts: PostStore, key: string): Promise<PostResult> {
-  const kind = await posts.cancel(key);
-  if (kind === "already_posted") {
-    const end = await posts.endOf(key);
-    return { kind: "already_posted", at: end?.at ?? null };
-  }
+export async function cancelQueuedJob(posts: PostStore, messageKey: string): Promise<PostResult> {
+  const result = await posts.cancel(messageKey);
+  if (result.kind === "already_posted") return { kind: "already_posted", at: result.at };
   return { kind: "canceled" };
 }
 

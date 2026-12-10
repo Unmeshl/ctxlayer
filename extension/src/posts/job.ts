@@ -9,6 +9,8 @@ export type FailReason = "" | "rejected" | "forbidden";
 /** One post the user already approved. Cleared only after ingest returns 200. */
 export interface PostJob {
   key: string;
+  /** Stable id of the chat message. Several job ids can belong to one message; at most one is live. */
+  messageKey?: string;
   externalId: string;
   extId: string;
   thread: string;

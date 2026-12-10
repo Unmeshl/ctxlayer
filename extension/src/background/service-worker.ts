@@ -1,8 +1,8 @@
 import { CtxApi } from "../api/client";
 import { OAUTH } from "../api/routes";
 import { cancelQueuedJob, flushPostJobs, loadInsertPreview, postPrefill, sendApprovedPost, settleReportedPost } from "./actions";
-import { postSurface } from "../posts/job";
-import { PostStore } from "../posts/store";
+import { withQueueLock } from "../posts/lock";
+import { liveJob, messageKeyOf, messageSurface, PostStore } from "../posts/store";
 import { messageExternalId } from "../domain/external-id";
 import { formatClock } from "../domain/format";
 import { flushWhenOnline, RawStore } from "../raw/client";
@@ -105,7 +105,9 @@ async function handle(message: Record<string, unknown>, sender: chrome.runtime.M
     case "save-connection":
       return saveConnection(String(message.url ?? ""), String(message.token ?? ""), String(message.room ?? ""));
     case "remove-all":
-      await chrome.storage.local.clear();
+      await withQueueLock(async () => {
+        await chrome.storage.local.clear();
+      });
       await deleteQueue();
       await setBadge(true, false);
       return { ok: true };
@@ -120,9 +122,9 @@ async function handle(message: Record<string, unknown>, sender: chrome.runtime.M
     case "confirm-post":
       return confirmPost(message);
     case "cancel-post":
-      return cancelPost(String(message.key ?? ""));
+      return cancelPost(String(message.messageKey ?? message.key ?? ""));
     case "retry-post":
-      return retryPost(String(message.key ?? ""));
+      return retryPost(String(message.messageKey ?? message.key ?? ""));
     default:
       return { ok: false, error: "failed" };
   }
@@ -156,7 +158,7 @@ async function getPopup(url: string): Promise<Record<string, unknown>> {
     if (preview.state === "unreachable" && kind === "default") kind = "unreachable";
   }
   const waitingPosts = (await posts().waiting()).map((job) => ({
-    key: job.key,
+    key: job.messageKey || job.key,
     preview: job.summary.slice(0, 60),
     site: job.site,
     at: job.enqueuedAt,
@@ -233,33 +235,27 @@ async function previewInsert(): Promise<Record<string, unknown>> {
 async function previewPost(message: Record<string, unknown>): Promise<Record<string, unknown>> {
   const settings = await load();
   if (!settings.credential) return { ok: false, state: "signedout", room: settings.thread };
-  const generation = Number(message.generation ?? 0);
-  const externalId = await messageExternalId({
-    site: String(message.site ?? ""),
-    path: String(message.path ?? ""),
-    index: Number(message.index ?? 0),
-    text: String(message.text ?? ""),
-    generation,
-  });
-  const baseId = await messageExternalId({
+  const messageKey = String(message.messageKey ?? "") || await messageExternalId({
     site: String(message.site ?? ""),
     path: String(message.path ?? ""),
     index: Number(message.index ?? 0),
     text: String(message.text ?? ""),
     generation: 0,
   });
+  const state = await posts().load();
+  const job = liveJob(state, messageKey) ?? state.jobs.find((item) => messageKeyOf(item) === messageKey && item.status === "expired") ?? null;
   const posted = await readPosted();
-  const job = await posts().get(externalId);
-  const surface = postSurface({ ingested: Boolean(generation === 0 && posted[baseId]), job });
+  const named = messageSurface(state, messageKey);
+  const surface = named === "posted" || posted[messageKey] ? "already" : named === "default" ? "preview" : named;
   return {
     ok: true,
     state: surface === "already" ? "preview" : surface,
     prefill: postPrefill(String(message.role ?? "assistant"), String(message.text ?? "")),
-    externalId,
+    messageKey,
     agent: settings.agent,
     room: settings.thread,
-    already: surface === "already" && posted[baseId] ? { at: posted[baseId].at } : null,
-    queuedAt: job?.enqueuedAt ?? null,
+    already: surface === "already" && posted[messageKey] ? { at: posted[messageKey].at } : null,
+    queuedAt: job?.status === "waiting" ? job.enqueuedAt : null,
     failReason: job?.failReason ?? "",
     summary: job?.summary ?? "",
   };
@@ -269,8 +265,13 @@ async function confirmPost(message: Record<string, unknown>): Promise<Record<str
   const settings = await load();
   const role = message.role === "assistant" ? "assistant" : "user";
   const raw = String(message.raw ?? "");
-  const externalId = String(message.externalId ?? "");
-  const extId = externalId.slice(0, 24);
+  const messageKey = String(message.messageKey ?? "") || await messageExternalId({
+    site: String(message.site ?? ""),
+    path: String(message.path ?? ""),
+    index: Number(message.index ?? 0),
+    text: raw,
+    generation: 0,
+  });
   try {
     const result = await sendApprovedPost(
       settings,
@@ -278,21 +279,27 @@ async function confirmPost(message: Record<string, unknown>): Promise<Record<str
         raw,
         approved: String(message.approved ?? ""),
         role,
-        extId,
-        externalId,
+        extId: messageKey.slice(0, 24),
+        externalId: messageKey,
+        messageKey,
+        again: message.again === true,
         site: String(message.site ?? ""),
         path: String(message.path ?? ""),
         index: Number(message.index ?? 0),
-        generation: Number(message.generation ?? 0),
+        generation: 0,
       },
       { api: api(settings), raw: rawStore(settings), posts: posts() },
     );
+    const logged = await posts().load();
+    const jobId = logged.records.find((item) => (item.messageKey === messageKey || item.key === messageKey) && item.until > Date.now())?.key
+      ?? liveJob(logged, messageKey)?.key
+      ?? messageKey;
     if (result.kind === "posted") {
-      if (result.at != null) await rememberPost(message, raw, externalId, result.at);
-      return { kind: "posted", ok: true, duplicate: result.duplicate };
+      if (result.at != null) await rememberPost(message, raw, messageKey, result.at);
+      return { kind: "posted", ok: true, duplicate: result.duplicate, jobId };
     }
-    if (result.kind === "canceled") return { kind: "canceled", ok: false };
-    return { kind: result.kind, ok: false, reason: result.kind === "failed" ? result.reason : "" };
+    if (result.kind === "canceled") return { kind: "canceled", ok: false, jobId };
+    return { kind: result.kind, ok: false, jobId, reason: result.kind === "failed" ? result.reason : "" };
   } catch (error) {
     return { ok: false, error: publicError(error) };
   }
@@ -617,7 +624,7 @@ async function retryPost(key: string): Promise<Record<string, unknown>> {
   if (!job) return { kind: "queued", ok: false };
   const settings = await load();
   const report = await flushPostJobs(settings, { api: api(settings), raw: rawStore(settings), posts: store });
-  const result = await settleReportedPost(key, report, store);
+  const result = await settleReportedPost(job.key, report, store);
   if (result.kind === "posted") {
     if (result.at != null) await rememberPost({ site: job.site, path: job.path, index: job.index, generation: 0 }, job.raw, job.externalId, result.at);
     return { kind: "posted", ok: true };
@@ -732,7 +739,6 @@ async function deleteQueue(): Promise<void> {
       req.onerror = () => resolve();
       req.onblocked = () => resolve();
     });
-  await posts().clear();
   await Promise.all([drop("ctxlayer-raw"), drop("ctxlayer-posts")]);
 }
 

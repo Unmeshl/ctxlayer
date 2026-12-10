@@ -58,7 +58,7 @@ function paint(payload: PopupPayload): void {
   });
   document.querySelectorAll<HTMLButtonElement>("[data-cancel-post]").forEach((button) => {
     button.addEventListener("click", () => {
-      void chrome.runtime.sendMessage({ type: "cancel-post", key: button.dataset.cancelPost }).then(() => boot());
+      void chrome.runtime.sendMessage({ type: "cancel-post", messageKey: button.dataset.cancelPost }).then(() => boot());
     });
   });
   document.getElementById("site-switch")?.addEventListener("click", () => void onSite());
@@ -103,7 +103,6 @@ async function onPrimary(): Promise<void> {
   }
   const tab = await activeTab();
   if (tab?.id != null) await chrome.tabs.sendMessage(tab.id, { type: "open-insert" });
-  window.close();
 }
 
 async function onSite(): Promise<void> {

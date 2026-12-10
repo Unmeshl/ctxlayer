@@ -8,4 +8,5 @@ export const chatgptSelectors: SiteSelectors = {
   assistantMessage: ['[data-message-author-role="assistant"]'],
   actionRow: ['[data-testid="conversation-turn-actions"]', "[data-testid='message-actions']"],
   messageText: [".markdown", "[data-message-content]", ".whitespace-pre-wrap"],
+  thread: ["main", "[data-testid='conversation-turns']"],
 };

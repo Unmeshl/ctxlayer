@@ -6,6 +6,8 @@ export const TERMINAL_TTL_MS = 5 * 60 * 1000;
 
 export interface JobEnd {
   key: string;
+  /** Chat message this job belonged to. Cancel and preview resolve through this, not a stored job id. */
+  messageKey?: string;
   outcome: "sent" | "canceled" | "expired";
   at: number | null;
   until: number;
@@ -29,21 +31,63 @@ export function queueStorageKey(name = "ctxlayer"): string {
 /**
  * The only way to change the queue. Takes the Web Lock, reads the one key, runs fn, writes that key once.
  */
+export function messageKeyOf(job: Pick<PostJob, "key" | "messageKey">): string {
+  return job.messageKey || job.key;
+}
+
+/** The waiting or failed job for this message, if there is one. */
+export function liveJob(state: QueueState, messageKey: string): PostJob | null {
+  const live = state.jobs.filter((job) => messageKeyOf(job) === messageKey && (job.status === "waiting" || job.status === "failed"));
+  live.sort((a, b) => b.enqueuedAt - a.enqueuedAt);
+  return live[0] ?? null;
+}
+
+function enforceOneLive(state: QueueState): void {
+  const drop = new Set<string>();
+  const grouped = new Map<string, PostJob[]>();
+  for (const job of state.jobs) {
+    if (job.status !== "waiting" && job.status !== "failed") continue;
+    const id = messageKeyOf(job);
+    const list = grouped.get(id) ?? [];
+    list.push(job);
+    grouped.set(id, list);
+  }
+  for (const list of grouped.values()) {
+    if (list.length < 2) continue;
+    list.sort((a, b) => b.enqueuedAt - a.enqueuedAt);
+    for (const extra of list.slice(1)) drop.add(extra.key);
+  }
+  if (drop.size) state.jobs = state.jobs.filter((job) => !drop.has(job.key));
+}
+
 export async function withQueue<T>(store: PostStore, fn: (state: QueueState) => Promise<T>): Promise<T> {
   return withQueueLock(async () => {
     const state = await store.load();
     const result = await fn(state);
+    enforceOneLive(state);
     await store.save(state);
     return result;
   });
+}
+
+/** What the pill shows for one message: its live job, else a posted record, else the plain Post pill. */
+export function messageSurface(state: QueueState, messageKey: string, now = Date.now()): "queued" | "failed" | "expired" | "posted" | "default" {
+  const live = liveJob(state, messageKey);
+  if (live?.status === "waiting") return "queued";
+  if (live?.status === "failed") return "failed";
+  if (state.jobs.some((job) => messageKeyOf(job) === messageKey && job.status === "expired")) return "expired";
+  const sent = state.records.some((item) => item.until > now && item.outcome === "sent" && (item.messageKey === messageKey || item.key === messageKey));
+  return sent ? "posted" : "default";
 }
 
 export function recordOf(state: QueueState, key: string, now = Date.now()): JobEnd | null {
   return state.records.find((item) => item.key === key && item.until > now) ?? null;
 }
 
-/** A sent record blocks the same job. A canceled record does not: that job is finished, and a new post uses a new id. */
+/** A sent record blocks the same job id. A canceled record does not block a different job of the same message. */
 export function enqueue(state: QueueState, job: PostJob, now = Date.now()): PostJob | null {
+  const live = liveJob(state, messageKeyOf(job));
+  if (live) return live;
   const end = recordOf(state, job.key, now);
   if (end?.outcome === "sent") return null;
   const existing = state.jobs.find((item) => item.key === job.key);
@@ -59,9 +103,11 @@ export function enqueue(state: QueueState, job: PostJob, now = Date.now()): Post
 /** Remember how a job ended, in this state object. A canceled record is never replaced. */
 export function finish(state: QueueState, key: string, outcome: JobEnd["outcome"], at: number | null, now = Date.now()): void {
   const prior = recordOf(state, key, now);
+  const job = state.jobs.find((item) => item.key === key);
+  const messageKey = job?.messageKey || prior?.messageKey || key;
   if (!(prior?.outcome === "canceled" && outcome !== "canceled")) {
     state.records = state.records.filter((item) => item.key !== key || item.until <= now);
-    state.records.push({ key, outcome, at: outcome === "sent" ? at : null, until: now + TERMINAL_TTL_MS });
+    state.records.push({ key, messageKey, outcome, at: outcome === "sent" ? at : null, until: now + TERMINAL_TTL_MS });
   }
   if (outcome === "expired") {
     state.jobs = state.jobs.map((job) => (job.key === key ? { ...job, status: "expired" as const } : job));
@@ -131,26 +177,37 @@ export class PostStore {
     });
   }
 
-  /** Failed Try again. Same locked read-modify-write as every other queue change. */
-  markWaiting(key: string): Promise<PostJob | null> {
+  /** Failed Try again. Resolves the message's live job, then the same locked write as every other change. */
+  markWaiting(messageKey: string): Promise<PostJob | null> {
     return withQueue(this, async (state) => {
-      const job = state.jobs.find((item) => item.key === key);
-      if (!job || job.status !== "failed") return null;
-      if (recordOf(state, key)?.outcome === "sent") return null;
+      const job = state.jobs.find((item) => item.key === messageKey && item.status === "failed")
+        ?? state.jobs.find((item) => messageKeyOf(item) === messageKey && item.status === "failed")
+        ?? null;
+      if (!job) return null;
+      if (recordOf(state, job.key)?.outcome === "sent") return null;
       job.status = "waiting";
       job.failReason = "";
       return job;
     });
   }
 
-  /** Cancel under the queue lock. Already accepted by the server stays sent. */
-  cancel(key: string): Promise<"canceled" | "already_posted"> {
+  /**
+   * Cancel the message's live job. The record is read inside this lock.
+   * A sent job stays sent. There is nothing to cancel when no live job remains.
+   */
+  cancel(messageKey: string): Promise<{ kind: "canceled" } | { kind: "already_posted"; at: number | null }> {
     return withQueue(this, async (state) => {
-      if (recordOf(state, key)?.outcome === "sent") return "already_posted";
-      const job = state.jobs.find((item) => item.key === key);
-      if (!job) return "canceled";
-      finish(state, key, "canceled", null);
-      return "canceled";
+      const now = Date.now();
+      const live = liveJob(state, messageKey) ?? state.jobs.find((job) => job.key === messageKey && (job.status === "waiting" || job.status === "failed")) ?? null;
+      if (live) {
+        const sent = recordOf(state, live.key, now);
+        if (sent?.outcome === "sent") return { kind: "already_posted", at: sent.at };
+        finish(state, live.key, "canceled", null, now);
+        return { kind: "canceled" };
+      }
+      const sent = state.records.find((item) => item.until > now && item.outcome === "sent" && (item.messageKey === messageKey || item.key === messageKey));
+      if (sent) return { kind: "already_posted", at: sent.at };
+      return { kind: "canceled" };
     });
   }
 

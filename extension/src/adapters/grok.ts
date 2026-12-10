@@ -8,4 +8,5 @@ export const grokSelectors: SiteSelectors = {
   assistantMessage: ['[data-role="assistant"]', 'article[data-author="assistant"]'],
   actionRow: ['[data-testid="grok-actions"]'],
   messageText: ["[data-message-content]", ".grok-message-text"],
+  thread: ["main"],
 };

@@ -17,6 +17,36 @@ function sources(dir: string): string[] {
 }
 
 describe("queue storage", () => {
+  it("keeps at most one live job for a message key", async () => {
+    const posts = new PostStore("one-live");
+    const job = (key: string, enqueuedAt: number): PostJob => ({
+      key,
+      messageKey: "E0",
+      externalId: key,
+      extId: key,
+      thread: "room",
+      role: "user",
+      raw: "raw",
+      summary: "summary",
+      scope: "",
+      layerId: "",
+      site: "claude",
+      path: "/chat",
+      index: 0,
+      generation: enqueuedAt,
+      enqueuedAt,
+      phase: "save",
+      localId: null,
+      pointer: null,
+      status: "waiting",
+      failReason: "",
+      sentAt: null,
+    });
+    await posts.put(job("old-job", 1));
+    await posts.put(job("new-job", 2));
+    expect((await posts.list()).map((item) => item.key)).toEqual(["new-job"]);
+  });
+
   it("only store.ts names the queue key", () => {
     const root = path.join(process.cwd(), "src");
     const hits = sources(root).filter((file) => {

@@ -4,7 +4,7 @@ import { CtxApi } from "../src/api/client";
 import { cancelQueuedJob, flushPostJobs, sendApprovedPost, settleReportedPost } from "../src/background/actions";
 import { probeServer } from "../src/domain/connection";
 import { postSurface } from "../src/posts/job";
-import { PostStore } from "../src/posts/store";
+import { messageSurface, PostStore } from "../src/posts/store";
 import { RawStore } from "../src/raw/client";
 import { RawQueue } from "../src/raw/queue";
 import { DEFAULT_SETTINGS } from "../src/shared/settings";
@@ -672,6 +672,42 @@ describe("extension client against real http_server.py and mockctx", () => {
       { api: sibApi, raw: sibRaw, posts: expired },
     );
     expect((await expired.list()).filter((job) => job.status === "expired")).toEqual([]);
+  });
+
+  it("cancels a re-posted message by its message key, not the old job id", async () => {
+    const posts = new PostStore("repost-cancel");
+    const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).includes("/ingest")) throw new Error("down");
+      return fetch(input, init);
+    }) as typeof fetch;
+    const rawStore = new RawStore({ base, token, fetchImpl, queue: new RawQueue(indexedDB, () => Date.now(), "repost-raw") });
+    const api = new CtxApi({ base, token, fetchImpl, sleep: async () => undefined, attempts: 1 });
+    const settings = { ...DEFAULT_SETTINGS, credential: token, serverUrl: base, thread: "repost-room", layerId: "", scope: "" as const };
+    const input = {
+      raw: "E0 raw",
+      approved: "E0 summary",
+      role: "user" as const,
+      extId: "E0",
+      externalId: "E0",
+      messageKey: "E0",
+      site: "claude",
+      path: "/chat",
+      index: 0,
+    };
+    const before = ingestCount(await (await fetch(`${control}/seen`)).json());
+    expect((await sendApprovedPost(settings, input, { api, raw: rawStore, posts })).kind).toBe("queued");
+    expect((await cancelQueuedJob(posts, "E0")).kind).toBe("canceled");
+    expect((await sendApprovedPost(settings, input, { api, raw: rawStore, posts })).kind).toBe("queued");
+    const live = (await posts.list()).find((job) => job.messageKey === "E0" && job.status === "waiting");
+    expect(live?.key).toBeTruthy();
+    expect(live?.key).not.toBe("E0");
+    expect((await cancelQueuedJob(posts, "E0")).kind).toBe("canceled");
+    expect(await posts.waiting()).toEqual([]);
+    expect(messageSurface(await posts.load(), "E0")).toBe("default");
+    expect(ingestCount(await (await fetch(`${control}/seen`)).json()) - before).toBe(0);
+    expect((await sendApprovedPost(settings, input, { api, raw: rawStore, posts })).kind).toBe("queued");
+    expect(messageSurface(await posts.load(), "E0")).toBe("queued");
+    expect(ingestCount(await (await fetch(`${control}/seen`)).json()) - before).toBe(0);
   });
 
   it("reports can't reach on 502 and when the server is gone", async () => {

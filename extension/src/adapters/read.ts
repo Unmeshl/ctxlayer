@@ -53,6 +53,21 @@ export function latestTurns(doc: Document, selectors: SiteSelectors): { user: Tu
   return { user: user ? toTurn(user) : null, assistant: assistant ? toTurn(assistant) : null, turns };
 }
 
+/** The message list. The adapter's thread root when it is in the page, otherwise the node that holds every message. Body only when neither exists. */
+export function findThread(doc: Document, selectors: SiteSelectors): HTMLElement {
+  if (selectors.thread?.length) {
+    const marked = queryFirst(doc, selectors.thread);
+    if (isHtml(marked)) return marked;
+  }
+  const messages = readMessages(doc, selectors);
+  let node: HTMLElement | null = messages[0]?.block.parentElement ?? null;
+  while (node && node !== doc.documentElement) {
+    if (messages.every((message) => node!.contains(message.block))) return node;
+    node = node.parentElement;
+  }
+  return doc.body;
+}
+
 export function findComposer(doc: Document, selectors: SiteSelectors): HTMLElement | null {
   const el = queryFirst(doc, selectors.composer);
   return isHtml(el) ? el : null;

@@ -1,8 +1,8 @@
 import css from "../ui/ui.css";
 import { checkIcon, layersIcon, upIcon } from "../ui/icons";
-import { findComposer, findComposerBox, insertAtCaret, readMessages, undoInsert, type ChatMessage } from "../adapters/read";
+import { findComposer, findComposerBox, findThread, insertAtCaret, readMessages, undoInsert, type ChatMessage } from "../adapters/read";
 import { pillStyle, placeComposerPill, popoverPlacement, themeFromBackground, type Box } from "../domain/anchor";
-import { shouldAutoPreview } from "../domain/external-id";
+import { messageExternalId, shouldAutoPreview } from "../domain/external-id";
 import type { InsertDraft } from "../domain/format";
 import { POST_COPY, batchPostedToast, postedToast, roomRejected, waitingBody, waitingToast } from "../domain/post-copy";
 import { formatClock } from "../domain/format";
@@ -97,8 +97,7 @@ export function startPage(site: SiteId, base: SiteSelectors): void {
     draw();
     if (armed) return;
     armed = true;
-    const box = findComposer(document, selectors);
-    const watch = box?.parentElement ?? document.body;
+    const watch = findThread(document, selectors);
     const observer = new MutationObserver(() => schedule(draw));
     observer.observe(watch, { childList: true, subtree: true });
     window.addEventListener("resize", () => schedule(draw));
@@ -266,27 +265,27 @@ async function openInsert(root: ShadowRoot, selectors: SiteSelectors): Promise<v
     if (key.key === "Enter" && (key.ctrlKey || key.metaKey)) doInsert.click();
   };
   root.addEventListener("keydown", onKey);
-  const close = pop.close;
-  pop.close = () => {
-    root.removeEventListener("keydown", onKey);
-    close();
-  };
+  pop.onClose(() => root.removeEventListener("keydown", onKey));
+}
+
+async function postKey(site: SiteId, message: ChatMessage): Promise<string> {
+  return messageExternalId({ site, path: location.pathname, index: message.index, text: message.text, generation: 0 });
 }
 
 async function openPost(root: ShadowRoot, site: SiteId, status: PageStatus, message: ChatMessage, generation: number): Promise<void> {
+  const messageKey = await postKey(site, message);
   const result = (await chrome.runtime.sendMessage({
     type: "preview-post",
+    messageKey,
     site,
     path: location.pathname,
     index: message.index,
     role: message.role,
     text: message.text,
-    generation,
   })) as {
     ok?: boolean;
     state?: string;
     prefill?: string;
-    externalId?: string;
     agent?: string;
     room?: string;
     already?: { at: number } | null;
@@ -294,15 +293,15 @@ async function openPost(root: ShadowRoot, site: SiteId, status: PageStatus, mess
     failReason?: "" | "rejected" | "forbidden";
   };
   if (result.state === "queued") {
-    openWaiting(root, result.room || status.room, result.externalId ?? "", result.queuedAt ?? Date.now());
+    openWaiting(root, result.room || status.room, messageKey, result.queuedAt ?? Date.now());
     return;
   }
   if (result.state === "failed") {
-    openFailed(root, result.room || status.room, result.externalId ?? "", result.failReason || "rejected");
+    openFailed(root, result.room || status.room, messageKey, result.failReason || "rejected");
     return;
   }
   if (result.state === "expired") {
-    openExpired(root, site, status, message, result.externalId ?? "");
+    openExpired(root, site, status, message, messageKey);
     return;
   }
   if (result.already && generation === 0) {
@@ -379,24 +378,25 @@ async function openPost(root: ShadowRoot, site: SiteId, status: PageStatus, mess
       }
       const approved = area.value;
       pop.close();
+      const messageKey = await postKey(site, message);
       const sent = (await chrome.runtime.sendMessage({
         type: "confirm-post",
+        messageKey,
         site,
         path: location.pathname,
         index: message.index,
         role: message.role,
         raw: message.text,
         approved,
-        externalId: result.externalId,
-        generation,
+        again: generation > 0,
       })) as { ok?: boolean; kind?: string; reason?: string };
       if (sent?.kind === "canceled") {
-      if (pill) restorePill(pill, status);
-      return;
-    }
-    if (sent?.kind === "queued") {
+        if (pill) restorePill(pill, status);
+        return;
+      }
+      if (sent?.kind === "queued") {
         paintWaiting(pill);
-        toast(root, waitingToast(result.room || status.room), { icon: "none", action: { label: POST_COPY.cancelPost, onClick: () => void cancelQueued(root, result.externalId ?? "", pill, result.room || status.room) } });
+        toast(root, waitingToast(result.room || status.room), { icon: "none", action: { label: POST_COPY.cancelPost, onClick: () => void cancelQueued(root, messageKey, pill, result.room || status.room) } });
         return;
       }
       if (sent?.kind === "failed") {
@@ -404,13 +404,13 @@ async function openPost(root: ShadowRoot, site: SiteId, status: PageStatus, mess
         const room = result.room || status.room;
         paintFailed(pill, false);
         toast(root, reason === "forbidden" ? roomRejected(room) : POST_COPY.tokenRejected, { icon: "none" });
-        openFailed(root, room, result.externalId ?? "", reason);
+        openFailed(root, room, messageKey, reason);
         return;
       }
       if (sent?.kind === "expired") {
         paintFailed(pill, true);
         toast(root, POST_COPY.expiredBody, { icon: "none" });
-        openExpired(root, site, status, message, result.externalId ?? "");
+        openExpired(root, site, status, message, messageKey);
         return;
       }
       if (!sent?.ok) {
@@ -504,7 +504,7 @@ function button(root: ShadowRoot, className: string, kids: (Node | string)[], la
   return node;
 }
 
-function popover(root: ShadowRoot, title: string, prefer: "above" | "below" = "above"): { body: HTMLElement; footer: HTMLElement; title: HTMLElement; close: () => void } {
+function popover(root: ShadowRoot, title: string, prefer: "above" | "below" = "above"): { body: HTMLElement; footer: HTMLElement; title: HTMLElement; close: () => void; onClose: (fn: () => void) => void } {
   root.querySelector(".pop")?.remove();
   const pop = document.createElement("div");
   const host = root.host instanceof HTMLElement ? root.host.getBoundingClientRect() : { top: 0, bottom: 0 };
@@ -536,12 +536,14 @@ function popover(root: ShadowRoot, title: string, prefer: "above" | "below" = "a
   root.append(pop);
   const pill = root.querySelector("button");
   pill?.setAttribute("aria-expanded", "true");
+  const after: Array<() => void> = [];
   const close = () => {
+    for (const fn of after) fn();
     pop.remove();
     pill?.setAttribute("aria-expanded", "false");
   };
   x.addEventListener("click", close);
-  return { body, footer, title: b, close };
+  return { body, footer, title: b, close, onClose: (fn) => after.push(fn) };
 }
 
 function previewBox(draft: InsertDraft): HTMLElement {
@@ -679,7 +681,7 @@ function openExpired(root: ShadowRoot, site: SiteId, status: PageStatus, message
   pop.footer.append(
     smallButton(POST_COPY.close, false, () => {
       pop.close();
-      void chrome.runtime.sendMessage({ type: "cancel-post", key });
+      void chrome.runtime.sendMessage({ type: "cancel-post", messageKey: key });
       restorePill(pill, status);
     }),
     smallButton(POST_COPY.postAgain, false, () => {
@@ -690,7 +692,7 @@ function openExpired(root: ShadowRoot, site: SiteId, status: PageStatus, message
 }
 
 async function cancelQueued(root: ShadowRoot, key: string, pill: Element | null, room = ""): Promise<void> {
-  const result = (await chrome.runtime.sendMessage({ type: "cancel-post", key })) as { kind?: string; at?: number | null };
+  const result = (await chrome.runtime.sendMessage({ type: "cancel-post", messageKey: key })) as { kind?: string; at?: number | null };
   if (result?.kind === "already_posted") {
     paintPosted(pill, result.at);
     toast(root, postedToast(room));
@@ -701,7 +703,7 @@ async function cancelQueued(root: ShadowRoot, key: string, pill: Element | null,
 }
 
 async function retryQueued(root: ShadowRoot, key: string, pill: Element | null, room: string): Promise<void> {
-  const sent = (await chrome.runtime.sendMessage({ type: "retry-post", key })) as { kind?: string };
+  const sent = (await chrome.runtime.sendMessage({ type: "retry-post", messageKey: key })) as { kind?: string };
   if (sent?.kind === "posted") {
     if (pill instanceof HTMLElement) {
       pill.classList.remove("warn", "danger", "busy");

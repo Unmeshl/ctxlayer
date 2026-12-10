@@ -77,4 +77,6 @@ export interface SiteSelectors {
   assistantMessage: string[];
   actionRow: string[];
   messageText: string[];
+  /** Message list root. The page watches this for new messages. Unconfirmed on the live site. */
+  thread?: string[];
 }

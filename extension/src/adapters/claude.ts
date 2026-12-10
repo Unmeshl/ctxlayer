@@ -8,4 +8,5 @@ export const claudeSelectors: SiteSelectors = {
   assistantMessage: ['[data-testid="assistant-message"]', ".font-claude-response"],
   actionRow: ['[data-testid="message-actions"]', ".message-actions"],
   messageText: ["[data-message-content]", ".markdown", ".whitespace-pre-wrap"],
+  thread: ["main", "[data-testid='conversation']"],
 };
