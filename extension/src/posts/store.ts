@@ -3,6 +3,7 @@ import type { PostJob } from "./job";
 const DB_NAME = "ctxlayer-posts";
 const DB_VERSION = 1;
 const JOBS = "jobs";
+export const CLAIM_LEASE_MS = 2 * 60 * 1000;
 
 export class PostStore {
   private chain: Promise<unknown> = Promise.resolve();
@@ -44,6 +45,28 @@ export class PostStore {
 
   waiting(): Promise<PostJob[]> {
     return this.list().then((jobs) => jobs.filter((job) => job.status === "waiting").sort((a, b) => a.enqueuedAt - b.enqueuedAt));
+  }
+
+  /**
+   * Take the job for this flush. One readwrite transaction reads claimedAt and writes it,
+   * so two stores cannot both win. A claim younger than the lease is left alone.
+   */
+  claim(key: string, now: number, leaseMs = CLAIM_LEASE_MS): Promise<PostJob | null> {
+    return this.lock(async () => {
+      const db = await openDb(this.factory, this.dbName);
+      try {
+        return await txDone(db, async (jobs) => {
+          const job = await request<PostJob | undefined>(jobs.get(key));
+          if (!job || job.status !== "waiting") return null;
+          if (typeof job.claimedAt === "number" && now - job.claimedAt < leaseMs) return null;
+          const claimed = { ...job, claimedAt: now };
+          await request(jobs.put(claimed));
+          return claimed;
+        });
+      } finally {
+        db.close();
+      }
+    });
   }
 
   private lock<T>(fn: () => Promise<T>): Promise<T> {

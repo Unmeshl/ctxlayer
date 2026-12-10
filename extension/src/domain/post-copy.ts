@@ -3,6 +3,7 @@
 export const POST_COPY = {
   waitingPill: "◷ Waiting to post",
   cancelPost: "Cancel post",
+  cancel: "Cancel",
   keepWaiting: "Keep waiting",
   canceledToast: "Canceled. Nothing was posted.",
   failedPill: "! Not posted",

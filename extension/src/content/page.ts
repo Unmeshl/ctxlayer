@@ -148,7 +148,8 @@ function mountPost(site: SiteId, status: PageStatus, message: ChatMessage, hosts
     const pill = button(host.shadowRoot!, "pbtn", [upIcon(), "Post to room"], `Post this message to ${status.room || "the room"}`);
     pill.addEventListener("click", () => void openPost(host!.shadowRoot!, site, status, message, 0));
   }
-  const tracked = (status.posts ?? []).find((job) => job.index === message.index && job.path === location.pathname);
+  const matches = (status.posts ?? []).filter((job) => job.index === message.index && job.path === location.pathname);
+  const tracked = matches.find((job) => job.status !== "expired") ?? matches[0];
   const pill = host.shadowRoot?.querySelector(".pbtn");
   if (pill) paintTrackedPill(pill, tracked);
   if (message.actionRow) {
@@ -277,7 +278,7 @@ async function openPost(root: ShadowRoot, site: SiteId, status: PageStatus, mess
     return;
   }
   if (result.state === "expired") {
-    openExpired(root, site, status, message);
+    openExpired(root, site, status, message, result.externalId ?? "");
     return;
   }
   if (result.already && generation === 0) {
@@ -366,11 +367,17 @@ async function openPost(root: ShadowRoot, site: SiteId, status: PageStatus, mess
       return;
     }
     if (sent?.kind === "failed") {
+      const reason = sent.reason === "forbidden" ? "forbidden" : "rejected";
+      const room = result.room || status.room;
       paintFailed(pill, false);
+      toast(root, reason === "forbidden" ? roomRejected(room) : POST_COPY.tokenRejected, { icon: "none" });
+      openFailed(root, room, result.externalId ?? "", reason);
       return;
     }
     if (sent?.kind === "expired") {
       paintFailed(pill, true);
+      toast(root, POST_COPY.expiredBody, { icon: "none" });
+      openExpired(root, site, status, message, result.externalId ?? "");
       return;
     }
     if (!sent?.ok) {
@@ -620,11 +627,15 @@ function openFailed(root: ShadowRoot, room: string, key: string, reason: "reject
   );
 }
 
-function openExpired(root: ShadowRoot, site: SiteId, status: PageStatus, message: ChatMessage): void {
+function openExpired(root: ShadowRoot, site: SiteId, status: PageStatus, message: ChatMessage, key: string): void {
   const pop = popover(root, POST_COPY.expiredPill, "below");
   pop.body.append(hint(POST_COPY.expiredBody));
+  const pill = root.querySelector(".pbtn");
   pop.footer.append(
-    smallButton(POST_COPY.close, false, () => pop.close()),
+    smallButton(POST_COPY.close, false, () => {
+      pop.close();
+      void cancelQueued(root, key, pill);
+    }),
     smallButton(POST_COPY.postAgain, false, () => {
       pop.close();
       void openPost(root, site, status, message, 1);

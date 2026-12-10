@@ -27,6 +27,10 @@ export interface PostJob {
   pointer: RawPointer | null;
   status: PostStatus;
   failReason: FailReason;
+  /** Set inside the claim transaction. A lease younger than 2 minutes belongs to an in-flight flush. */
+  claimedAt: number | null;
+  /** When ingest returned 200. Already posted shows this, not the queue time. */
+  sentAt: number | null;
 }
 
 export type StepOutcome =
@@ -82,8 +86,9 @@ export async function stepPost(job: PostJob, deps: PostStepDeps): Promise<StepOu
     }
     if (current.phase === "ingest" && current.pointer) {
       await deps.ingest(current);
+      const sent = { ...current, sentAt: Date.now(), claimedAt: null };
       await deps.remove(current.key);
-      return { type: "done", job: current };
+      return { type: "done", job: sent };
     }
     return { type: "waiting", job: current };
   } catch (error) {

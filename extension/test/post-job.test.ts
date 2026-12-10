@@ -31,6 +31,8 @@ function job(over: Partial<PostJob> = {}): PostJob {
     pointer: null,
     status: "waiting",
     failReason: "",
+    claimedAt: null,
+    sentAt: null,
     ...over,
   };
 }
@@ -125,7 +127,7 @@ describe("queued post job", () => {
     });
     expect(popup.querySelector("#waiting-row")?.textContent).toContain("2 waiting to post · will send when ctxlayer is back");
     expect(popup.querySelector("#review-posts")?.textContent).toBe("Review");
-    expect(popup.querySelector("[data-cancel-post='ext-1']")?.textContent).toBe("Cancel post");
+    expect(popup.querySelector("[data-cancel-post='ext-1']")?.textContent).toBe("Cancel");
     expect(popup.textContent).not.toContain(job().summary.slice(60));
     expect(postSurface({ ingested: true, job: job() })).toBe("queued");
     expect(postSurface({ ingested: true, job: null })).toBe("already");

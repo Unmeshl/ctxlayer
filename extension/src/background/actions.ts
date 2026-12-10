@@ -85,7 +85,10 @@ export async function sendApprovedPost(
     pointer: null,
     status: "waiting",
     failReason: "",
+    claimedAt: null,
+    sentAt: null,
   };
+  await dropExpiredSiblings(deps.posts, job);
   if (job.status === "failed") {
     job.status = "waiting";
     job.failReason = "";
@@ -94,7 +97,20 @@ export async function sendApprovedPost(
   return outcomeOf(await stepPost(job, postDeps(settings, deps, now)));
 }
 
+const flushFlights = new WeakMap<PostStore, Promise<{ sent: PostJob[]; failed: PostJob | null; expired: PostJob[] }>>();
+
 export async function flushPostJobs(
+  settings: Settings,
+  deps: { api: Pick<CtxApi, "ingestSummary">; raw: Pick<RawStore, "saveNow" | "makePointer">; posts: PostStore; now?: number },
+): Promise<{ sent: PostJob[]; failed: PostJob | null; expired: PostJob[] }> {
+  const inflight = flushFlights.get(deps.posts);
+  if (inflight) return inflight;
+  const run = flushPostJobsOnce(settings, deps).finally(() => flushFlights.delete(deps.posts));
+  flushFlights.set(deps.posts, run);
+  return run;
+}
+
+async function flushPostJobsOnce(
   settings: Settings,
   deps: { api: Pick<CtxApi, "ingestSummary">; raw: Pick<RawStore, "saveNow" | "makePointer">; posts: PostStore; now?: number },
 ): Promise<{ sent: PostJob[]; failed: PostJob | null; expired: PostJob[] }> {
@@ -104,17 +120,26 @@ export async function flushPostJobs(
   const expired: PostJob[] = [];
   let failed: PostJob | null = null;
   for (const job of waiting) {
-    const outcome = await stepPost(job, postDeps(settings, deps, now));
+    const claimed = await deps.posts.claim(job.key, now);
+    if (!claimed) continue;
+    const outcome = await stepPost(claimed, postDeps(settings, deps, now));
     if (outcome.type === "done") sent.push(outcome.job);
-    else if (outcome.type === "expired") expired.push(outcome.job);
+    else if (outcome.type === "expired") expired.push(await releaseClaim(deps.posts, outcome.job));
     else if (outcome.type === "failed") {
-      failed = outcome.job;
+      failed = await releaseClaim(deps.posts, outcome.job);
       break;
     } else {
+      await releaseClaim(deps.posts, outcome.job);
       break;
     }
   }
   return { sent, failed, expired };
+}
+
+async function releaseClaim(posts: PostStore, job: PostJob): Promise<PostJob> {
+  const released = { ...job, claimedAt: null };
+  await posts.put(released);
+  return released;
 }
 
 function postDeps(
@@ -153,6 +178,14 @@ function postDeps(
       });
     },
   };
+}
+
+async function dropExpiredSiblings(posts: PostStore, job: PostJob): Promise<void> {
+  for (const other of await posts.list()) {
+    if (other.key !== job.key && other.status === "expired" && other.site === job.site && other.path === job.path && other.index === job.index) {
+      await posts.remove(other.key);
+    }
+  }
 }
 
 function outcomeOf(outcome: StepOutcome): PostResult {

@@ -200,6 +200,45 @@ describe("extension client against real http_server.py and mockctx", () => {
     await expect(new CtxApi({ base, token: ghost, sleep: async () => undefined, attempts: 1 }).rooms()).rejects.toThrow("403");
   });
 
+  it("two concurrent flushes ingest one waiting job once", async () => {
+    const name = "flight-posts";
+    const first = new PostStore(indexedDB, name);
+    const second = new PostStore(indexedDB, name);
+    await first.put({
+      key: "flight-ext",
+      externalId: "flight-ext",
+      extId: "flight",
+      thread: "flight-room",
+      role: "user",
+      raw: "flight raw",
+      summary: "flight summary",
+      scope: "",
+      layerId: "",
+      site: "claude",
+      path: "/chat",
+      index: 1,
+      generation: 0,
+      enqueuedAt: Date.now(),
+      phase: "save",
+      localId: null,
+      pointer: null,
+      status: "waiting",
+      failReason: "",
+      claimedAt: null,
+      sentAt: null,
+    });
+    const rawStore = new RawStore({ base, token, queue: new RawQueue(indexedDB, () => Date.now(), "flight-raw") });
+    const api = new CtxApi({ base, token, sleep: async () => undefined, attempts: 1 });
+    const settings = { ...DEFAULT_SETTINGS, credential: token, serverUrl: base, thread: "flight-room", layerId: "", scope: "" as const };
+    const before = ingestCount(await (await fetch(`${control}/seen`)).json());
+    const [left, right] = await Promise.all([
+      flushPostJobs(settings, { api, raw: rawStore, posts: first }),
+      flushPostJobs(settings, { api, raw: rawStore, posts: second }),
+    ]);
+    expect(left.sent.length + right.sent.length).toBe(1);
+    expect(ingestCount(await (await fetch(`${control}/seen`)).json()) - before).toBe(1);
+  });
+
   it("queues a post while the server is unreachable and ingests it once after flush", async () => {
     let up = false;
     const posts = new PostStore(indexedDB, "queued-post");

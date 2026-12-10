@@ -130,7 +130,7 @@ function waitingRow(doc: Document, model: PopupModel): HTMLElement {
     const item = el(doc, "li");
     item.append(
       el(doc, "span", {}, `${reviewPreview(post.preview)} · ${post.site} · ${formatClock(new Date(post.at))}`),
-      el(doc, "button", { class: "link sm", type: "button", "data-cancel-post": post.key }, POST_COPY.cancelPost),
+      el(doc, "button", { class: "link sm", type: "button", "data-cancel-post": post.key }, POST_COPY.cancel),
     );
     list.append(item);
   }

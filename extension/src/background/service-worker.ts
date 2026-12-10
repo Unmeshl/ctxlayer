@@ -502,11 +502,23 @@ function api(settings: Settings): CtxApi {
   return new CtxApi({ base: settings.serverUrl, token: settings.credential });
 }
 
+let sharedPosts: PostStore | undefined;
+let flushInFlight: Promise<void> | null = null;
+
 function posts(): PostStore {
-  return new PostStore();
+  sharedPosts ??= new PostStore();
+  return sharedPosts;
 }
 
-async function flushAll(settings: Settings): Promise<void> {
+function flushAll(settings: Settings): Promise<void> {
+  if (flushInFlight) return flushInFlight;
+  flushInFlight = flushAllOnce(settings).finally(() => {
+    flushInFlight = null;
+  });
+  return flushInFlight;
+}
+
+async function flushAllOnce(settings: Settings): Promise<void> {
   await rawStore(settings).flush();
   const report = await flushPostJobs(settings, { api: api(settings), raw: rawStore(settings), posts: posts() });
   for (const job of report.sent) {
@@ -514,7 +526,7 @@ async function flushAll(settings: Settings): Promise<void> {
       { site: job.site, path: job.path, index: job.index, generation: 0 },
       job.raw,
       job.externalId,
-      job.enqueuedAt,
+      job.sentAt ?? Date.now(),
     );
   }
   await tellAll({ type: "posts-flushed", sent: report.sent.map((job) => ({ index: job.index, path: job.path, site: job.site, at: Date.now(), room: job.thread })), expired: report.expired.map((job) => ({ index: job.index, path: job.path, site: job.site })), failed: report.failed ? { index: report.failed.index, path: report.failed.path, site: report.failed.site, reason: report.failed.failReason, room: report.failed.thread } : null });
