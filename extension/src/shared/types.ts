@@ -34,6 +34,7 @@ export interface Settings {
   agent: string;
   lastConnectedAt: number | null;
   lastUpdatedAt: number | null;
+  checkedAt: number | null;
 }
 
 export interface RawPointer {

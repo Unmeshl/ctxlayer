@@ -3,7 +3,8 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { spawn, type ChildProcess } from "node:child_process";
-import { afterAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { probeServer } from "../src/domain/connection";
 import { RawStore } from "../src/raw/client";
 import type { RawQueue } from "../src/raw/queue";
 import { hashBodies } from "../src/raw/hash";
@@ -39,8 +40,9 @@ function start(): Promise<void> {
 }
 
 describe("extension client against ctx-local http_server.py", () => {
+  beforeAll(start);
+
   it("saves with a bearer token, is idempotent, and returns a real pointer", async () => {
-    await start();
     const queue = { enqueue() { throw new Error("offline"); } } as unknown as RawQueue;
     const store = new RawStore({ storeUrl: base, apiBase: "http://127.0.0.1:9", token, queue });
     const health = await fetch(`${base}/v1/health`);
@@ -76,6 +78,32 @@ describe("extension client against ctx-local http_server.py", () => {
       body: "{}",
     });
     expect(wrong.status).toBe(404);
+  });
+
+  it("reports each connection state from the real bearer check", async () => {
+    const secret = "not-the-saved-token";
+    const ok = await probeServer({ url: base, token, room: "room-1", now: Date.UTC(2026, 11, 10, 17, 4) });
+    expect(ok.state).toBe("connected");
+    expect(JSON.stringify(ok)).not.toContain(token);
+
+    const rejected = await probeServer({ url: base, token: secret, room: "room-1" });
+    expect(rejected).toEqual({ state: "rejected" });
+    expect(JSON.stringify(rejected)).not.toContain(secret);
+
+    const wrongRoom = await probeServer({ url: base, token, room: "forbidden" });
+    expect(wrongRoom).toEqual({ state: "wrong-room" });
+
+    const other = await probeServer({ url: base, token, room: "room-1", fetchImpl: async () => new Response("no", { status: 500 }) });
+    expect(other).toEqual({ state: "other", status: 500 });
+  });
+
+  it("reports can't reach once that server is gone", async () => {
+    const url = base;
+    child.kill();
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    const down = await probeServer({ url, token: "ignored", room: "room-1", timeoutMs: 1000 });
+    expect(down.state).toBe("unreachable");
+    if (down.state === "unreachable") expect(down.host).toBe(new URL(url).host);
   });
 });
 

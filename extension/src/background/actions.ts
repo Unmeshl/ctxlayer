@@ -1,7 +1,7 @@
 import { CtxApi } from "../api/client";
 import { formatClock, formatInsert, type InsertDraft } from "../domain/format";
 import type { RawStore, SaveInput, SaveResult } from "../raw/client";
-import { assertSeparateStores, POST_CAP } from "../shared/settings";
+import { POST_CAP } from "../shared/settings";
 import type { Settings } from "../shared/types";
 import { HttpError } from "../shared/errors";
 import { TrimmedExtractiveSummarizer } from "../summary/summarizer";
@@ -45,7 +45,6 @@ export async function sendApprovedPost(
   if (!settings.apiBase) throw new Error("missing-api");
   if (!settings.thread) throw new Error("missing-thread");
   if (!input.approved.trim()) throw new Error("no-turns");
-  assertSeparateStores(settings.apiBase, settings.storeUrl);
   const save: SaveInput = {
     thread: settings.thread,
     author: input.role,

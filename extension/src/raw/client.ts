@@ -47,7 +47,6 @@ export class RawStore {
   }
 
   async save(input: SaveInput): Promise<SaveResult> {
-    refuseIfSameOrigin(this.options.apiBase, this.options.storeUrl);
     try {
       const saved = await this.postSave(input);
       return { localId: saved.local_id, created: saved.created, queued: false, duplicate: !saved.created };
@@ -91,7 +90,6 @@ export class RawStore {
   }
 
   private async postSave(input: SaveInput | QueuedRaw): Promise<{ local_id: number; created: boolean }> {
-    refuseIfSameOrigin(this.options.apiBase, this.options.storeUrl);
     const data = await this.request(
       "POST",
       RAW.save,
@@ -133,15 +131,6 @@ export class RawStore {
     const text = await response.text();
     if (!text) return {};
     return JSON.parse(text) as unknown;
-  }
-}
-
-export function refuseIfSameOrigin(apiBase: string, storeUrl: string): void {
-  if (!apiBase || !storeUrl) return;
-  const api = new URL(apiBase);
-  const store = new URL(storeUrl);
-  if (api.origin === store.origin) {
-    throw new Error("raw store URL must not be the ctxlayer server");
   }
 }
 

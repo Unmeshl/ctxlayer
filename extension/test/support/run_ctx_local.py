@@ -78,6 +78,8 @@ def install_stub(ref: Path):
             }
 
         def search(self, query, thread=None, scope=None, k=5, principal=None):
+            if thread == "forbidden":
+                raise CtxError("layer_read_denied", "this token cannot read the room")
             return {"hits": []}
 
         def expand(self, pointer, principal=None):

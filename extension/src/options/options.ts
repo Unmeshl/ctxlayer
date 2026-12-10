@@ -1,9 +1,11 @@
 import { checkIcon } from "../ui/icons";
+import { connectedLine, isDefaultServer, savedTokenLine, validateServerUrl, validateToken, DEFAULT_SERVER } from "../domain/connection";
 import type { SiteId } from "../shared/types";
 import { SITE_HOST } from "../shared/types";
 
 interface OptionsPayload {
   signedIn: boolean;
+  connected: boolean;
   agent: string;
   room: string;
   rooms: string[];
@@ -14,19 +16,53 @@ interface OptionsPayload {
   autoSave: boolean;
   privacyUrl: string;
   appUrl: string;
+  serverUrl: string;
+  tokenLast4: string;
+  checkedAt: number | null;
 }
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 
+let links = { privacyUrl: "", appUrl: "" };
+let wired = false;
+let bootGen = 0;
+
 void boot();
 
 async function boot(): Promise<void> {
+  const gen = ++bootGen;
   const payload = (await chrome.runtime.sendMessage({ type: "get-options" })) as OptionsPayload;
+  if (gen !== bootGen) return;
+  links = { privacyUrl: payload.privacyUrl, appUrl: payload.appUrl };
   paint(payload);
-  wire(payload);
+  if (!wired) {
+    wire();
+    wired = true;
+  }
 }
 
 function paint(p: OptionsPayload): void {
+  const url = $<HTMLInputElement>("server-url");
+  if (document.activeElement !== url) url.value = p.serverUrl || DEFAULT_SERVER;
+  $("reset-server").hidden = isDefaultServer(url.value);
+  const saved = Boolean(p.tokenLast4);
+  $("token-entry").hidden = saved;
+  $("token-saved").hidden = !saved;
+  if (saved) $("token-saved-text").textContent = savedTokenLine(p.tokenLast4);
+  if (p.connected && p.checkedAt) {
+    const row = $("conn-result");
+    row.replaceChildren();
+    const dot = document.createElement("span");
+    dot.className = "dot";
+    row.append(dot, document.createTextNode(` ${connectedLine(p.agent, p.checkedAt)}`));
+  }
+  const locked = !p.connected;
+  for (const id of ["account-locked", "room-locked", "sites-locked"]) $(id).hidden = !locked;
+  $<HTMLFieldSetElement>("account-fields").disabled = locked;
+  $<HTMLFieldSetElement>("room-fields").disabled = locked;
+  $<HTMLFieldSetElement>("sites-fields").disabled = locked;
+  refreshSaveButton();
+
   $("signed-out").hidden = p.signedIn;
   $("signed-in").hidden = !p.signedIn;
   const name = $("signed-name");
@@ -65,7 +101,7 @@ function statusLine(on: boolean, check: OptionsPayload["checks"]["claude"]): str
   return "";
 }
 
-function wire(initial: OptionsPayload): void {
+function wire(): void {
   $("sign-in").addEventListener("click", () => void signIn());
   $("pair").addEventListener("click", () => void pair());
   $("sign-out").addEventListener("click", () => void mutate({ type: "sign-out" }));
@@ -73,11 +109,49 @@ function wire(initial: OptionsPayload): void {
   $("rooms-retry").addEventListener("click", () => void mutate({ type: "refresh-rooms" }));
   $("rooms-refresh").addEventListener("click", () => void mutate({ type: "refresh-rooms" }));
   $("open-app").addEventListener("click", () => {
-    if (initial.appUrl) void chrome.tabs.create({ url: initial.appUrl });
+    if (links.appUrl) void chrome.tabs.create({ url: links.appUrl });
   });
   $("privacy").addEventListener("click", () => {
-    if (initial.privacyUrl) void chrome.tabs.create({ url: initial.privacyUrl });
+    if (links.privacyUrl) void chrome.tabs.create({ url: links.privacyUrl });
   });
+  const url = $<HTMLInputElement>("server-url");
+  const token = $<HTMLInputElement>("agent-token");
+  url.addEventListener("input", () => {
+    $("reset-server").hidden = isDefaultServer(url.value);
+    refreshSaveButton();
+  });
+  token.addEventListener("input", () => refreshSaveButton());
+  url.addEventListener("blur", () => showUrlError(true));
+  token.addEventListener("blur", () => {
+    token.value = token.value.trim();
+    showTokenError(true);
+  });
+  $("reset-server").addEventListener("click", () => {
+    url.value = DEFAULT_SERVER;
+    $("reset-server").hidden = true;
+    clearFieldError(url, "server-error");
+    refreshSaveButton();
+  });
+  $("token-toggle").addEventListener("click", () => {
+    const show = token.type === "password";
+    token.type = show ? "text" : "password";
+    const toggle = $("token-toggle");
+    toggle.setAttribute("aria-pressed", String(show));
+    toggle.setAttribute("aria-label", show ? "Hide token" : "Show token");
+  });
+  $("token-replace").addEventListener("click", () => {
+    $("token-saved").hidden = true;
+    $("token-entry").hidden = false;
+    token.value = "";
+    token.type = "password";
+    $("token-toggle").setAttribute("aria-pressed", "false");
+    $("token-toggle").setAttribute("aria-label", "Show token");
+    token.focus();
+    refreshSaveButton();
+  });
+  $("token-remove").addEventListener("click", () => void mutate({ type: "remove-key" }));
+  $("save-test").addEventListener("click", () => void saveAndTest());
+  $("conn-allow").addEventListener("click", () => void saveAndTest());
   $<HTMLSelectElement>("room-select").addEventListener("change", (event) => {
     void mutate({ type: "set-room", room: (event.target as HTMLSelectElement).value });
   });
@@ -134,6 +208,136 @@ async function mutate(message: unknown): Promise<void> {
   await chrome.runtime.sendMessage(message);
   flash();
   await boot();
+}
+
+function refreshSaveButton(): void {
+  const urlOk = validateServerUrl($<HTMLInputElement>("server-url").value) == null;
+  const tokenOk = !$("token-entry").hidden && validateToken($<HTMLInputElement>("agent-token").value).error == null;
+  $<HTMLButtonElement>("save-test").disabled = !(urlOk && tokenOk);
+}
+
+function showUrlError(visible: boolean): void {
+  const input = $<HTMLInputElement>("server-url");
+  const message = validateServerUrl(input.value);
+  setFieldError(input, "server-error", visible ? message : null);
+}
+
+function showTokenError(visible: boolean): void {
+  const input = $<HTMLInputElement>("agent-token");
+  const message = validateToken(input.value).error;
+  setFieldError(input, "token-error", visible ? message : null);
+}
+
+function setFieldError(input: HTMLInputElement, errorId: string, message: string | null): void {
+  const node = $(errorId);
+  if (!message) {
+    node.hidden = true;
+    node.textContent = "";
+    input.removeAttribute("aria-invalid");
+    input.removeAttribute("aria-describedby");
+    return;
+  }
+  node.hidden = false;
+  node.textContent = message;
+  input.setAttribute("aria-invalid", "true");
+  input.setAttribute("aria-describedby", errorId);
+}
+
+function clearFieldError(input: HTMLInputElement, errorId: string): void {
+  setFieldError(input, errorId, null);
+}
+
+async function saveAndTest(): Promise<void> {
+  const urlInput = $<HTMLInputElement>("server-url");
+  const tokenInput = $<HTMLInputElement>("agent-token");
+  tokenInput.value = tokenInput.value.trim();
+  showUrlError(true);
+  showTokenError(true);
+  if (validateServerUrl(urlInput.value) || validateToken(tokenInput.value).error) return;
+  const url = urlInput.value.trim();
+  const token = validateToken(tokenInput.value).token;
+  $("conn-blocked").hidden = true;
+  if (!isDefaultServer(url)) {
+    const origin = new URL(url).origin + "/*";
+    const granted = await chrome.permissions.request({ origins: [origin] });
+    if (!granted) {
+      $("conn-blocked").hidden = false;
+      return;
+    }
+  }
+  const button = $<HTMLButtonElement>("save-test");
+  button.disabled = true;
+  button.replaceChildren(Object.assign(document.createElement("span"), { className: "spin" }), document.createTextNode("Testing…"));
+  urlInput.disabled = true;
+  tokenInput.disabled = true;
+  $<HTMLButtonElement>("token-toggle").disabled = true;
+  const room = $<HTMLSelectElement>("room-select").value;
+  const result = (await chrome.runtime.sendMessage({ type: "save-connection", url, token, room })) as {
+    state?: string;
+    agent?: string;
+    checkedAt?: number;
+    host?: string;
+    status?: number;
+  };
+  urlInput.disabled = false;
+  tokenInput.disabled = false;
+  $<HTMLButtonElement>("token-toggle").disabled = false;
+  button.replaceChildren(document.createTextNode("Save and test"));
+  refreshSaveButton();
+  renderConnectionResult(result);
+  if (result.state === "connected") {
+    tokenInput.value = "";
+    flash();
+    await boot();
+  }
+}
+
+function renderConnectionResult(result: { state?: string; agent?: string; checkedAt?: number; host?: string; status?: number }): void {
+  const row = $("conn-result");
+  row.replaceChildren();
+  clearFieldError($<HTMLInputElement>("agent-token"), "token-error");
+  if (result.state === "connected" && result.checkedAt) {
+    const dot = document.createElement("span");
+    dot.className = "dot";
+    row.append(dot, document.createTextNode(` ${connectedLine(result.agent ?? "", result.checkedAt)}`));
+    return;
+  }
+  if (result.state === "rejected") {
+    setFieldError($<HTMLInputElement>("agent-token"), "token-error", "This token wasn't accepted. Check it or replace it.");
+    return;
+  }
+  if (result.state === "wrong-room") {
+    row.append(document.createTextNode("This token can't use this room. "));
+    const link = document.createElement("button");
+    link.type = "button";
+    link.className = "link";
+    link.textContent = "Choose another room";
+    link.addEventListener("click", () => document.getElementById("room")?.scrollIntoView());
+    row.append(link);
+    return;
+  }
+  if (result.state === "unreachable") {
+    const banner = document.createElement("div");
+    banner.className = "banner err";
+    banner.textContent = `Can't reach ctxlayer at ${result.host ?? "the server"}. Check that ctx-local is running.`;
+    const again = document.createElement("button");
+    again.type = "button";
+    again.className = "btn small";
+    again.textContent = "Try again";
+    again.addEventListener("click", () => void saveAndTest());
+    banner.append(" ", again);
+    row.append(banner);
+    return;
+  }
+  if (result.state === "other") {
+    row.append(document.createTextNode(`Something went wrong (${result.status ?? ""}). Your settings are unchanged. `));
+    const again = document.createElement("button");
+    again.type = "button";
+    again.className = "btn small";
+    again.textContent = "Try again";
+    again.addEventListener("click", () => void saveAndTest());
+    row.append(again);
+  }
 }
 
 function flash(): void {

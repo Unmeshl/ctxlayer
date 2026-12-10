@@ -18,6 +18,7 @@ describe("popup copy", () => {
     expect(signedOut.textContent).toContain("You’re signed out");
     expect(signedOut.textContent).toContain("Sign in to read and post in your room. Nothing is sent until you do.");
     expect(signedOut.querySelector("#primary")?.textContent).toBe("Sign in");
+    expect(signedOut.querySelector("#settings")?.getAttribute("data-target")).toBe("connection");
 
     const empty = renderPopup({
       kind: "empty",

@@ -10,10 +10,11 @@ describe("manifest permissions", () => {
       "https://claude.ai/*",
       "https://chatgpt.com/*",
       "https://grok.com/*",
+      "https://*/*",
+      "http://127.0.0.1/*",
+      "http://localhost/*",
     ]);
     const text = JSON.stringify(manifest);
-    expect(text).not.toContain("https://*/*");
-    expect(text).not.toContain("http://*/*");
-    expect(text).not.toContain("http://localhost/*");
+    expect(text).not.toContain('"http://*/*"');
   });
 });

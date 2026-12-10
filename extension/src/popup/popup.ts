@@ -22,7 +22,14 @@ async function boot(): Promise<void> {
 function paint(payload: PopupPayload): void {
   app.replaceChildren(renderPopup(payload));
   document.getElementById("primary")?.addEventListener("click", () => void onPrimary());
-  document.getElementById("settings")?.addEventListener("click", () => void chrome.runtime.openOptionsPage());
+  document.getElementById("settings")?.addEventListener("click", () => {
+    const target = (document.getElementById("settings") as HTMLButtonElement | null)?.dataset.target;
+    if (target === "connection") {
+      void chrome.tabs.create({ url: chrome.runtime.getURL("options.html#connection") });
+      return;
+    }
+    void chrome.runtime.openOptionsPage();
+  });
   document.getElementById("room")?.addEventListener("change", (event) => {
     const room = (event.target as HTMLSelectElement).value;
     void chrome.runtime.sendMessage({ type: "set-room", room });

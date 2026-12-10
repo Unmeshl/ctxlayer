@@ -9,7 +9,7 @@ export const POSTED_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
 export const DEFAULT_SETTINGS: Settings = {
   credential: "",
-  apiBase: "",
+  apiBase: DEFAULT_STORE_URL,
   thread: "",
   storeUrl: DEFAULT_STORE_URL,
   sites: { claude: false, chatgpt: false, grok: false },
@@ -22,6 +22,7 @@ export const DEFAULT_SETTINGS: Settings = {
   agent: "",
   lastConnectedAt: null,
   lastUpdatedAt: null,
+  checkedAt: null,
 };
 
 export function mergeSettings(stored: unknown): Settings {
@@ -31,7 +32,7 @@ export function mergeSettings(stored: unknown): Settings {
   return {
     ...DEFAULT_SETTINGS,
     credential: typeof row.credential === "string" ? row.credential : "",
-    apiBase: typeof row.apiBase === "string" ? row.apiBase.replace(/\/+$/, "") : "",
+    apiBase: typeof row.apiBase === "string" && row.apiBase ? row.apiBase.replace(/\/+$/, "") : DEFAULT_STORE_URL,
     thread: typeof row.thread === "string" ? row.thread : "",
     storeUrl:
       typeof row.storeUrl === "string" && row.storeUrl
@@ -51,22 +52,8 @@ export function mergeSettings(stored: unknown): Settings {
     agent: typeof row.agent === "string" ? row.agent : "",
     lastConnectedAt: typeof row.lastConnectedAt === "number" ? row.lastConnectedAt : null,
     lastUpdatedAt: typeof row.lastUpdatedAt === "number" ? row.lastUpdatedAt : null,
+    checkedAt: typeof row.checkedAt === "number" ? row.checkedAt : null,
   };
-}
-
-export function assertSeparateStores(apiBase: string, storeUrl: string): void {
-  if (!apiBase) return;
-  let api: URL;
-  let store: URL;
-  try {
-    api = new URL(apiBase);
-    store = new URL(storeUrl);
-  } catch {
-    throw new Error("invalid-url");
-  }
-  if (api.origin === store.origin) {
-    throw new Error("raw store URL must not be the ctxlayer server");
-  }
 }
 
 export function applySelectorOverrides(

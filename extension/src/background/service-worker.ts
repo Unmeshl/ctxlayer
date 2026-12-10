@@ -4,6 +4,7 @@ import { loadInsertPreview, postPrefill, sendApprovedPost } from "./actions";
 import { messageExternalId } from "../domain/external-id";
 import { formatClock } from "../domain/format";
 import { flushWhenOnline, RawStore } from "../raw/client";
+import { probeServer } from "../domain/connection";
 import { RawQueue } from "../raw/queue";
 import { publicError } from "../shared/errors";
 import {
@@ -94,7 +95,10 @@ async function handle(message: Record<string, unknown>, sender: chrome.runtime.M
       return update(async (settings) => {
         settings.credential = "";
         settings.agent = "";
+        settings.checkedAt = null;
       });
+    case "save-connection":
+      return saveConnection(String(message.url ?? ""), String(message.token ?? ""), String(message.room ?? ""));
     case "remove-all":
       await chrome.storage.local.clear();
       await deleteQueue();
@@ -169,6 +173,10 @@ async function getOptions(): Promise<Record<string, unknown>> {
   };
   return {
     signedIn,
+    connected: Boolean(settings.credential),
+    serverUrl: settings.storeUrl || settings.apiBase,
+    tokenLast4: settings.credential ? settings.credential.slice(-4) : "",
+    checkedAt: settings.checkedAt,
     agent: settings.agent,
     room: settings.thread,
     rooms,
@@ -328,26 +336,46 @@ async function setSite(site: SiteId | null, on: boolean): Promise<{ ok: boolean 
   return { ok: true };
 }
 
+async function saveConnection(url: string, token: string, room: string): Promise<Record<string, unknown>> {
+  const result = await probeServer({ url, token, room });
+  if (result.state !== "connected") return result;
+  const settings = await load();
+  const base = url.replace(/\/+$/, "");
+  settings.apiBase = base;
+  settings.storeUrl = base;
+  settings.credential = token;
+  if (result.agent) settings.agent = result.agent;
+  settings.checkedAt = result.checkedAt;
+  settings.lastConnectedAt = result.checkedAt;
+  if (room) settings.thread = room;
+  await save(settings);
+  online = true;
+  await setBadge(false, true);
+  await flushWhenOnline(true, () => rawStore(settings).flush());
+  return result;
+}
+
 async function refreshConnection(): Promise<Settings> {
   const settings = await load();
-  if (!settings.credential || !settings.apiBase) {
+  if (!settings.credential) {
     online = false;
-    await setBadge(!settings.credential, false);
+    await setBadge(true, false);
     return settings;
   }
-  try {
-    if (settings.thread) {
-      const gate = await api(settings).hasNew(settings.thread);
-      if (gate.agent) settings.agent = gate.agent;
-    } else {
-      await refreshRooms();
-    }
-    settings.lastConnectedAt = Date.now();
+  const probe = await probeServer({
+    url: settings.storeUrl || settings.apiBase,
+    token: settings.credential,
+    room: settings.thread,
+  });
+  if (probe.state === "connected") {
     online = true;
+    if (probe.agent) settings.agent = probe.agent;
+    settings.checkedAt = probe.checkedAt;
+    settings.lastConnectedAt = probe.checkedAt;
     await save(settings);
     await setBadge(false, true);
     await flushWhenOnline(true, () => rawStore(settings).flush());
-  } catch {
+  } else {
     online = false;
     await setBadge(false, false);
   }

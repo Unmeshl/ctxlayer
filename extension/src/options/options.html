@@ -15,8 +15,44 @@
       <span class="saved" id="saved" role="status"></span>
     </div>
 
+    <section id="connection" aria-labelledby="h-connection">
+      <h2 id="h-connection">Connection</h2>
+      <div class="field">
+        <div class="label-row">
+          <label for="server-url">ctxlayer server</label>
+          <button type="button" class="link sm" id="reset-server" hidden>Reset to default</button>
+        </div>
+        <input id="server-url" type="url" inputmode="url" autocomplete="off" spellcheck="false" class="mono" value="http://127.0.0.1:8793">
+        <p class="help" id="server-help">Where ctx-local is running. Leave as is unless you moved it.</p>
+        <p class="field-error" id="server-error" hidden></p>
+      </div>
+      <div class="field" id="token-entry">
+        <label for="agent-token">Agent token</label>
+        <div class="token-wrap">
+          <input id="agent-token" type="password" autocomplete="off" spellcheck="false" class="mono" placeholder="Paste your agent token">
+          <button type="button" class="eye" id="token-toggle" aria-label="Show token" aria-pressed="false">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M2 12s4-6 10-6 10 6 10 6-4 6-10 6S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/></svg>
+          </button>
+        </div>
+        <p class="help">From your ctxlayer agent settings. Sent only to the server above.</p>
+        <p class="field-error" id="token-error" hidden></p>
+      </div>
+      <div class="line" id="token-saved" hidden>
+        <div class="t"><span id="token-saved-text"></span></div>
+        <span>
+          <button type="button" class="btn small" id="token-replace">Replace</button>
+          <button type="button" class="btn small danger" id="token-remove">Remove</button>
+        </span>
+      </div>
+      <button type="button" class="btn primary block" id="save-test" disabled>Save and test</button>
+      <div id="conn-result" role="status" aria-live="polite"></div>
+      <div class="banner err" id="conn-blocked" hidden>Chrome blocked access to this server. Allow it to connect. <button type="button" class="btn small" id="conn-allow">Allow</button></div>
+    </section>
+
     <section aria-labelledby="h-acct" id="account">
       <h2 id="h-acct">Account</h2>
+      <p class="help" id="account-locked" hidden>Connect to ctxlayer first.</p>
+      <fieldset class="card-fields" id="account-fields">
       <p class="help">Sign in once. You approve access on the ctxlayer page.</p>
       <div id="signed-out">
         <div class="banner err" role="alert" id="signed-out-banner"><b>You’re signed out</b>Sign in to read and post in your room. Nothing is sent until you do.</div>
@@ -39,10 +75,13 @@
           <button class="btn small danger" id="remove-key" type="button">Remove key</button>
         </div>
       </div>
+      </fieldset>
     </section>
 
     <section id="room">
       <h2>Room</h2>
+      <p class="help" id="room-locked" hidden>Connect to ctxlayer first.</p>
+      <fieldset class="card-fields" id="room-fields">
       <div id="room-signed-out"><p class="help">Sign in to choose a room.</p></div>
       <div id="room-loading" hidden><div class="skel" style="height:40px;border-radius:12px;width:60%"></div></div>
       <div id="room-error" hidden>
@@ -59,10 +98,13 @@
           <select id="room-select" class="sel"></select>
         </div>
       </div>
+      </fieldset>
     </section>
 
     <section id="sites">
       <h2>Sites</h2>
+      <p class="help" id="sites-locked" hidden>Connect to ctxlayer first.</p>
+      <fieldset class="card-fields" id="sites-fields">
       <p class="help">The extension only runs on sites you switch on. Chrome will ask you to allow ctxlayer on this site.</p>
       <div class="line">
         <div class="t"><b>claude.ai</b><small id="claude-status"></small></div>
@@ -76,6 +118,7 @@
         <div class="t"><b>grok.com</b><small id="grok-status"></small></div>
         <button class="sw" id="grok" type="button" role="switch" aria-checked="false" aria-label="ctxlayer on grok.com"></button>
       </div>
+      </fieldset>
     </section>
 
     <section>

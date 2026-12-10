@@ -1,7 +1,6 @@
 import { CtxApi } from "../api/client";
 import { RawStore } from "../raw/client";
 import type { SaveInput } from "../raw/client";
-import { assertSeparateStores } from "../shared/settings";
 import type { Settings, Turn } from "../shared/types";
 import { TrimmedExtractiveSummarizer, type Summarizer } from "./summarizer";
 
@@ -15,7 +14,6 @@ export async function publishTurns(settings: Settings, turns: Turn[], deps: Publ
   if (!settings.credential) throw new Error("missing credential");
   if (!settings.apiBase) throw new Error("missing-api");
   if (!settings.thread) throw new Error("missing-thread");
-  assertSeparateStores(settings.apiBase, settings.storeUrl);
   const ordered = [...turns].filter((t) => t.text.trim()).sort((a, b) => a.order - b.order);
   if (ordered.length === 0) throw new Error("no-turns");
 

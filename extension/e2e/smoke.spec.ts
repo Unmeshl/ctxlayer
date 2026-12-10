@@ -27,7 +27,7 @@ test("unpacked extension inserts a preview and posts a summary, not the raw tail
             credential: "",
             apiBase: api,
             thread: "room-1",
-            storeUrl: raw,
+            storeUrl: api,
             sites: { claude: true, chatgpt: false, grok: false },
             deviceId: "device-test",
             storeId: "ctx-local",
@@ -46,11 +46,12 @@ test("unpacked extension inserts a preview and posts a summary, not the raw tail
     const options = await context.newPage();
     await options.goto(`chrome-extension://${extensionId}/options.html`);
     await expect(options.getByRole("heading", { name: "ctxlayer for Chrome" })).toBeVisible();
-    await expect(options.getByText("You’re signed out")).toBeVisible();
-    await options.getByText("Pair with a key instead").click();
-    await options.locator("#k").fill("test-key");
-    await options.getByRole("button", { name: "Pair" }).click();
-    await expect(options.locator("#signed-name")).toContainText("Signed in");
+    await expect(options.getByRole("heading", { name: "Connection" })).toBeVisible();
+    await options.locator("#agent-token").fill("test-key");
+    await options.getByRole("button", { name: "Save and test" }).click();
+    await expect(options.getByText(/Connected as ada/)).toBeVisible();
+    await expect(options.getByText("Token saved on this device only · ends in …-key")).toBeVisible();
+    await expect(options.locator("#agent-token")).toBeHidden();
     await expect(options.locator("#autosave")).toHaveAttribute("aria-checked", "false");
 
     const chat = await context.newPage();

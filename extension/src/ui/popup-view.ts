@@ -49,7 +49,9 @@ export function renderPopup(model: PopupModel, doc: Document = document): HTMLEl
     body.append(el(doc, "div", { class: "muted sm", style: "text-align:center" }, COPY.nothing));
   }
   const footer = el(doc, "footer");
-  footer.append(el(doc, "button", { class: "link sm", id: "settings", type: "button" }, "Settings"));
+  const settingsBtn = el(doc, "button", { class: "link sm", id: "settings", type: "button" }, "Settings");
+  if (model.kind === "signedout" || model.kind === "unreachable") settingsBtn.dataset.target = "connection";
+  footer.append(settingsBtn);
   const showUpdated = model.updatedLabel && ["default", "success", "empty", "siteoff", "dom"].includes(model.kind);
   footer.append(el(doc, "span", {}, showUpdated ? `Updated ${model.updatedLabel}` : ""));
   root.append(header, body, footer);

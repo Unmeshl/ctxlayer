@@ -60,6 +60,10 @@ function onApi(req: IncomingMessage, res: ServerResponse, hits: Hit[]): void {
       send(res, { rooms: ["room-1"] });
       return;
     }
+    if (url.startsWith("/v1/search")) {
+      send(res, { hits: [], agent: "ada" });
+      return;
+    }
     if (url.startsWith("/v1/has-new")) {
       send(res, { count: 1, agent: "ada" });
       return;
