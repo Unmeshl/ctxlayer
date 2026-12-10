@@ -1,3 +1,4 @@
+import { normalizeMessageText } from "../domain/external-id";
 import type { SiteSelectors, Turn } from "../shared/types";
 
 export interface ChatMessage {
@@ -209,15 +210,41 @@ function toTurn(m: ChatMessage): Turn {
   return { role: m.role, text: m.text, extId: `${m.role}:${m.index}:${fnv(m.text)}`, order: m.order, index: m.index };
 }
 
+function isElementNode(node: Node): node is HTMLElement {
+  return node.nodeType === Node.ELEMENT_NODE;
+}
+
+function isBlockTag(el: HTMLElement): boolean {
+  return /^(ADDRESS|ARTICLE|ASIDE|BLOCKQUOTE|DD|DIV|DL|DT|FIGCAPTION|FIGURE|FOOTER|H[1-6]|HEADER|HR|LI|MAIN|NAV|OL|P|PRE|SECTION|TABLE|TD|TH|TR|UL)$/.test(el.tagName);
+}
+
+/** Block elements and <br> keep their line breaks. Runs of spaces are left for normalization. */
+function textWithBreaks(node: Node): string {
+  if (node.nodeType === Node.TEXT_NODE) return node.textContent ?? "";
+  if (!isElementNode(node)) return [...node.childNodes].map(textWithBreaks).join("");
+  if (node.tagName === "BR") return "\n";
+  let out = "";
+  for (const child of node.childNodes) {
+    if (isElementNode(child) && isBlockTag(child)) {
+      if (out && !out.endsWith("\n")) out += "\n";
+      out += textWithBreaks(child);
+      if (out && !out.endsWith("\n")) out += "\n";
+    } else {
+      out += textWithBreaks(child);
+    }
+  }
+  return out;
+}
+
 function messageText(block: HTMLElement, selectors: SiteSelectors): string {
   const inner = queryFirst(block, selectors.messageText);
   const source = inner && inner !== block ? inner : block;
   const clone = source.cloneNode(true) as HTMLElement;
-  if (clone instanceof HTMLElement) {
-    clone.querySelectorAll(selectors.actionRow.join(",")).forEach((node) => node.remove());
+  if (clone.nodeType === Node.ELEMENT_NODE) {
+    if (selectors.actionRow.length) clone.querySelectorAll(selectors.actionRow.join(",")).forEach((node) => node.remove());
     clone.querySelectorAll("[data-ctxlayer-host]").forEach((node) => node.remove());
   }
-  return (clone.textContent ?? "").replace(/\s+/g, " ").trim();
+  return normalizeMessageText(textWithBreaks(clone));
 }
 
 function fnv(text: string): string {

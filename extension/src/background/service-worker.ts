@@ -3,6 +3,7 @@ import { OAUTH } from "../api/routes";
 import { cancelQueuedJob, flushPostJobs, loadInsertPreview, postPrefill, sendApprovedPost, settleReportedPost } from "./actions";
 import { withQueueLock } from "../posts/lock";
 import { liveJob, loggedJobId, messageKeyOf, messageSurface, PostStore } from "../posts/store";
+import { messageRole } from "../domain/external-id";
 import { formatClock } from "../domain/format";
 import { flushWhenOnline, RawStore } from "../raw/client";
 import { probeServer } from "../domain/connection";
@@ -266,7 +267,12 @@ async function previewPost(message: Record<string, unknown>): Promise<Record<str
 
 async function confirmPost(message: Record<string, unknown>): Promise<Record<string, unknown>> {
   const settings = await load();
-  const role = message.role === "assistant" ? "assistant" : "user";
+  let role: "user" | "assistant";
+  try {
+    role = messageRole(message.role);
+  } catch {
+    return { ok: false, error: "missing role" };
+  }
   const raw = String(message.raw ?? "");
   const messageKey = messageKeyFrom(message);
   try {
@@ -602,7 +608,7 @@ async function flushAllOnce(settings: Settings): Promise<void> {
   for (const job of report.sent) {
     if (job.sentAt == null) continue;
     await rememberPost(
-      { site: job.site, path: job.path, index: job.index, generation: 0, messageKey: job.messageKey || job.key },
+      { site: job.site, path: job.path, index: job.index, generation: 0, role: job.role, messageKey: job.messageKey || job.key },
       job.raw,
       job.externalId,
       job.sentAt,
@@ -631,7 +637,7 @@ async function retryPost(key: string): Promise<Record<string, unknown>> {
   const report = await flushPostJobs(settings, { api: api(settings), raw: rawStore(settings), posts: store });
   const result = await settleReportedPost(job.key, report, store);
   if (result.kind === "posted") {
-    if (result.at != null) await rememberPost({ site: job.site, path: job.path, index: job.index, generation: 0 }, job.raw, job.externalId, result.at);
+    if (result.at != null) await rememberPost({ site: job.site, path: job.path, index: job.index, generation: 0, role: job.role }, job.raw, job.externalId, result.at);
     return { kind: "posted", ok: true };
   }
   if (result.kind === "failed") return { kind: "failed", ok: false, reason: result.reason };
@@ -660,7 +666,7 @@ async function rememberPost(message: Record<string, unknown>, raw: string, exter
     site: String(message.site ?? ""),
     path: String(message.path ?? ""),
     index: Number(message.index ?? 0),
-    role: message.role === "user" ? "user" : "assistant",
+    role: messageRole(message.role),
     raw,
   };
   await chrome.storage.local.set({ [POSTED_KEY]: prunePosted(posted, Date.now()) });

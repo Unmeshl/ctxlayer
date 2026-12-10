@@ -59,6 +59,7 @@ describe("settled pill latency", () => {
         url: doc.URL,
         siteMessageId: message.siteId,
         text: message.text,
+        role: message.role,
         peers,
       })));
       const elapsed = performance.now() - started;

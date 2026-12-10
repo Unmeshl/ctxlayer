@@ -40,6 +40,12 @@ export function isNewChatPath(path: string): boolean {
   return normalized.split("/").pop() === "new";
 }
 
+/** user or assistant. Missing or any other value is rejected. There is no default. */
+export function messageRole(role: unknown): "user" | "assistant" {
+  if (role === "user" || role === "assistant") return role;
+  throw new Error("missing role");
+}
+
 /**
  * Identity of one chat message (spec v1.5). No message index.
  * With the site's own message id: site and that id. The conversation path is left out.
@@ -56,7 +62,7 @@ export async function stableMessageKey(parts: {
   const siteId = parts.siteMessageId?.trim() ?? "";
   if (siteId) return [parts.site, siteId].join("\u001f");
   const conversation = conversationIdFromUrl(parts.url);
-  const role = parts.role?.trim() || "assistant";
+  const role = messageRole(parts.role);
   const textHash = await sha256(normalizeMessageText(parts.text));
   return [parts.site, conversation, role, textHash].join("\u001f");
 }

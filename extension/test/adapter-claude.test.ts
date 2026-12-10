@@ -7,8 +7,49 @@ import { claudeSelectors } from "../src/adapters/claude";
 import { findComposer, findThread, insertAtCaret, latestTurns, messageOnBlock, readMessages, watchThread } from "../src/adapters/read";
 import { stableMessageKey } from "../src/domain/external-id";
 import { chatgptSelectors } from "../src/adapters/chatgpt";
+import { grokSelectors } from "../src/adapters/grok";
 
 const fixture = (name: string) => new JSDOM(readFileSync(path.join(process.cwd(), "test/fixtures", name), "utf8")).window.document;
+
+describe("line breaks", () => {
+  it("keeps newlines from each adapter's message DOM", async () => {
+    const sites = [
+      ["claude", claudeSelectors, "data-testid", "user-message"],
+      ["chatgpt", chatgptSelectors, "data-message-author-role", "user"],
+      ["grok", grokSelectors, "data-role", "user"],
+    ] as const;
+    for (const [site, selectors, attr, value] of sites) {
+      const dom = new JSDOM("<main></main>", { url: `https://${site}.example/chat/abc` });
+      const doc = dom.window.document;
+      const main = doc.querySelector("main")!;
+      const add = (fill: (el: HTMLElement) => void) => {
+        const el = doc.createElement("div");
+        el.setAttribute(attr, value);
+        fill(el);
+        main.append(el);
+      };
+      add((el) => {
+        el.append(doc.createTextNode("one"), doc.createElement("br"), doc.createTextNode("two"));
+      });
+      add((el) => {
+        el.textContent = "one two";
+      });
+      add((el) => {
+        el.append(doc.createTextNode("one\r\n\r\n\r\ntwo"));
+      });
+      const messages = readMessages(doc, selectors);
+      expect(messages.map((message) => message.text)).toEqual(["one\ntwo", "one two", "one\n\n\ntwo"]);
+      const keys = await Promise.all(messages.map((message) => stableMessageKey({
+        site,
+        url: doc.URL,
+        text: message.text,
+        role: message.role,
+        siteMessageId: message.siteId,
+      })));
+      expect(new Set(keys).size).toBe(3);
+    }
+  });
+});
 
 describe("claude adapter", () => {
   it("reads the latest user and assistant turns from the fixture", () => {

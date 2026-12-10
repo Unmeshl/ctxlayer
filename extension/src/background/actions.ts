@@ -109,7 +109,7 @@ export async function sendApprovedPost(
       pageId: input.pageId,
     };
     dropExpiredSiblings(state, job);
-    return enqueue(state, job, now);
+    return enqueue(state, job, now, again);
   });
   if (!stored) {
     const sent = (await deps.posts.load()).records.find((item) => item.until > Date.now() && item.outcome === "sent" && (item.messageKey === messageKey || item.key === messageKey));

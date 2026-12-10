@@ -117,10 +117,14 @@ export function recordOf(state: QueueState, key: string, now = Date.now()): JobE
   return state.records.find((item) => item.key === key && item.until > now) ?? null;
 }
 
-/** A sent record blocks the same job id. A canceled record does not block a different job of the same message. */
-export function enqueue(state: QueueState, job: PostJob, now = Date.now()): PostJob | null {
+/**
+ * A sent record blocks the same job id. A canceled record does not block a different job of the same message.
+ * Post again drops the live job and always stores the new uuid.
+ */
+export function enqueue(state: QueueState, job: PostJob, now = Date.now(), again = false): PostJob | null {
   const live = liveJob(state, messageKeyOf(job));
-  if (live) return live;
+  if (live && !again) return live;
+  if (again && live) state.jobs = state.jobs.filter((item) => item.key !== live.key);
   const end = recordOf(state, job.key, now);
   if (end?.outcome === "sent") return null;
   const existing = state.jobs.find((item) => item.key === job.key);

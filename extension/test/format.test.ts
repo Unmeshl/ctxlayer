@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { formatInsert } from "../src/domain/format";
 import { messageExternalId, normalizeMessageText, shouldAutoPreview, stableMessageKey } from "../src/domain/external-id";
-import { bindStoredMessage, messageRef, rememberJob, resolveMessageKey } from "../src/domain/message-ref";
+import { bindStoredMessage, messageRef, rememberJob, resetMessageRefCounts, resolveMessageKey } from "../src/domain/message-ref";
 import { AUTO_SAVE_HELP, POST_COPY, alreadyPostedBody, conflictBody, linkShown, tooLateToCancel } from "../src/domain/post-copy";
 import { MOUNT_DEBOUNCE_MS, POST_STABLE_MS, nextPillTrack, postPillReady, reconcileFlushedPosts, settledThreadPillMs } from "../src/domain/post-ready";
 import { hashBodies } from "../src/raw/hash";
@@ -51,12 +51,13 @@ describe("external id", () => {
 
   it("keeps the same message key across a trailing newline and a new position", async () => {
     const url = "https://claude.ai/chat/abc12345";
-    const base = await stableMessageKey({ site: "claude", url, text: "X", siteMessageId: null });
-    const newline = await stableMessageKey({ site: "claude", url, text: "X\n", siteMessageId: null });
-    const spaced = await stableMessageKey({ site: "claude", url, text: "X\r\n", siteMessageId: null });
+    const base = await stableMessageKey({ site: "claude", url, text: "X", siteMessageId: null, role: "assistant" });
+    const newline = await stableMessageKey({ site: "claude", url, text: "X\n", siteMessageId: null, role: "assistant" });
+    const spaced = await stableMessageKey({ site: "claude", url, text: "X\r\n", siteMessageId: null, role: "assistant" });
     expect(newline).toBe(base);
     expect(spaced).toBe(base);
-    const otherChat = await stableMessageKey({ site: "claude", url: "https://claude.ai/chat/other999", text: "X", siteMessageId: null });
+    const otherChat = await stableMessageKey({ site: "claude", url: "https://claude.ai/chat/other999", text: "X", siteMessageId: null, role: "assistant" });
+    await expect(stableMessageKey({ site: "claude", url, text: "X", siteMessageId: null })).rejects.toThrow("missing role");
     expect(otherChat).not.toBe(base);
     const partial = await stableMessageKey({ site: "chatgpt", url: "https://chatgpt.com/c/abc12345", text: "QA partial", siteMessageId: "turn-1" });
     const grown = await stableMessageKey({ site: "chatgpt", url: "https://chatgpt.com/c/other", text: "QA partial PLUS FINAL ANSWER", siteMessageId: "turn-1" });
@@ -95,9 +96,9 @@ describe("external id", () => {
   it("keeps a grown element's job, and a 409 leaves Waiting", async () => {
     const url = "https://claude.ai/chat/abc12345";
     const block = {} as Element;
-    const partial = await messageRef(block, { site: "claude", url, siteMessageId: null, text: "partial" });
+    const partial = await messageRef(block, { site: "claude", url, siteMessageId: null, text: "partial", role: "assistant" });
     rememberJob(block, partial.key);
-    const grown = await messageRef(block, { site: "claude", url, siteMessageId: null, text: "partial PLUS FINAL" });
+    const grown = await messageRef(block, { site: "claude", url, siteMessageId: null, text: "partial PLUS FINAL", role: "assistant" });
     expect(grown.key).not.toBe(partial.key);
     expect(resolveMessageKey(block, grown.key, new Set([partial.key]))).toBe(partial.key);
     expect(resolveMessageKey(block, grown.key, new Set())).toBe(grown.key);
@@ -119,15 +120,50 @@ describe("external id", () => {
     const grownKey = await stableMessageKey({ site: "chatgpt", url: "https://chatgpt.com/c/abc", text: "partial plus more text", role: "assistant" });
     const userKey = await stableMessageKey({ site: "chatgpt", url: "https://chatgpt.com/c/abc", text: "partial plus more text", role: "user" });
     expect(grownKey).not.toBe(partialKey);
-    const stored = [
-      { messageKey: "older", jobId: "job-old", role: "assistant", path: "/c/abc", site: "chatgpt", text: "par", at: 5 },
-      { messageKey: partialKey, jobId: "job-1", role: "assistant", path: "/c/abc", site: "chatgpt", text: "partial", at: 10 },
-    ];
-    const fresh = bindStoredMessage({ contentKey: grownKey, site: "chatgpt", path: "/c/abc", role: "assistant", text: "partial plus more text", stored });
-    expect(fresh).toEqual({ messageKey: partialKey, jobId: "job-1" });
-    const reloaded = bindStoredMessage({ contentKey: grownKey, site: "chatgpt", path: "/c/abc", role: "assistant", text: "partial plus more text", stored });
-    expect(reloaded.jobId).toBe("job-1");
-    expect(bindStoredMessage({ contentKey: userKey, site: "chatgpt", path: "/c/abc", role: "user", text: "partial plus more text", stored }).messageKey).toBe(userKey);
+    const now = Date.now();
+    const queued = (messageKey: string, text: string, at = now): { messageKey: string; jobId: string; role: string; path: string; site: string; text: string; at: number; status: "waiting" } =>
+      ({ messageKey, jobId: messageKey, role: "assistant", path: "/c/abc", site: "chatgpt", text, at, status: "waiting" });
+    resetMessageRefCounts();
+    const gone = { get isConnected() { return false; } } as Element;
+    rememberJob(gone, partialKey);
+    const replaced = bindStoredMessage({
+      contentKey: grownKey, site: "chatgpt", path: "/c/abc", role: "assistant", text: "partial plus more text", element: {} as Element, now, stored: [queued(partialKey, "partial")],
+    });
+    expect(replaced.messageKey).toBe(partialKey);
+    const reloaded = bindStoredMessage({
+      contentKey: grownKey, site: "chatgpt", path: "/c/abc", role: "assistant", text: "partial plus more text", now, stored: [queued(partialKey, "partial")],
+    });
+    expect(reloaded.messageKey).toBe(partialKey);
+    const stillThere = { get isConnected() { return true; } } as Element;
+    rememberJob(stillThere, partialKey);
+    const separate = bindStoredMessage({
+      contentKey: grownKey, site: "chatgpt", path: "/c/abc", role: "assistant", text: "partial plus more text", element: {} as Element, now, stored: [queued(partialKey, "partial")],
+    });
+    expect(separate.messageKey).toBe(grownKey);
+    const postedLonger = bindStoredMessage({
+      contentKey: grownKey, site: "chatgpt", path: "/c/abc", role: "assistant", text: "Sure x thing", now,
+      stored: [{ messageKey: partialKey, jobId: "p", role: "assistant", path: "/c/abc", site: "chatgpt", text: "Sure x", at: now, status: "posted" }],
+    });
+    expect(postedLonger.messageKey).toBe(grownKey);
+    const surely = await stableMessageKey({ site: "chatgpt", url: "https://chatgpt.com/c/abc", text: "Surely", role: "assistant" });
+    expect(bindStoredMessage({
+      contentKey: surely, site: "chatgpt", path: "/c/abc", role: "assistant", text: "Surely", now,
+      stored: [queued("sure-key", "Sure")],
+    }).messageKey).toBe(surely);
+    expect(bindStoredMessage({
+      contentKey: grownKey, site: "chatgpt", path: "/c/abc", role: "assistant", text: "partial plus more text", now,
+      stored: [{ ...queued(partialKey, "partial"), status: "failed" }],
+    }).messageKey).toBe(grownKey);
+    expect(bindStoredMessage({
+      contentKey: grownKey, site: "chatgpt", path: "/c/abc", role: "assistant", text: "partial plus more text", now,
+      stored: [queued(partialKey, "partial", now - 6 * 24 * 60 * 60 * 1000)],
+    }).messageKey).toBe(grownKey);
+    const siteKey = await stableMessageKey({ site: "chatgpt", url: "https://chatgpt.com/c/abc", text: "partial plus more text", siteMessageId: "m-2", role: "assistant" });
+    expect(bindStoredMessage({
+      contentKey: siteKey, site: "chatgpt", path: "/c/abc", role: "assistant", text: "partial plus more text", siteMessageId: "m-2", now,
+      stored: [queued(partialKey, "partial")],
+    }).messageKey).toBe(siteKey);
+    expect(bindStoredMessage({ contentKey: userKey, site: "chatgpt", path: "/c/abc", role: "user", text: "partial plus more text", now, stored: [queued(partialKey, "partial")] }).messageKey).toBe(userKey);
   });
 
   it("does not auto-preview unless the switch is on", () => {

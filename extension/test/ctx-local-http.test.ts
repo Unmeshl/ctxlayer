@@ -736,8 +736,8 @@ describe.skipIf(!ctxLocalDir)("extension client against real http_server.py and 
     const rawStore = new RawStore({ base, token, fetchImpl, queue: new RawQueue(indexedDB, () => Date.now(), "rekey-raw") });
     const api = new CtxApi({ base, token, fetchImpl, sleep: async () => undefined, attempts: 1 });
     const settings = { ...DEFAULT_SETTINGS, credential: token, serverUrl: base, thread: "rekey-room", layerId: "", scope: "" as const };
-    const from = await stableMessageKey({ site: "claude", url: "https://claude.ai/new", text: "Hello" });
-    const to = await stableMessageKey({ site: "claude", url: "https://claude.ai/chat/11111111-2222-4333-8444-555555555555", text: "Hello" });
+    const from = await stableMessageKey({ site: "claude", url: "https://claude.ai/new", text: "Hello", role: "user" });
+    const to = await stableMessageKey({ site: "claude", url: "https://claude.ai/chat/11111111-2222-4333-8444-555555555555", text: "Hello", role: "user" });
     expect(from).not.toBe(to);
     const before = ingestCount(await (await fetch(`${control}/seen`)).json());
     expect((await sendApprovedPost(
@@ -767,12 +767,12 @@ describe.skipIf(!ctxLocalDir)("extension client against real http_server.py and 
       { element: other, text: "ask two" },
       { element: b, text: "OK" },
     ];
-    const refA = await messageRef(a, { site: "claude", url, siteMessageId: null, text: "OK", peers: thread });
-    const refB = await messageRef(b, { site: "claude", url, siteMessageId: null, text: "OK", peers: thread });
+    const refA = await messageRef(a, { site: "claude", url, siteMessageId: null, text: "OK", role: "assistant", peers: thread });
+    const refB = await messageRef(b, { site: "claude", url, siteMessageId: null, text: "OK", role: "assistant", peers: thread });
     expect(refA.key).toBe(refB.key);
     const withHistory = [{ element: above, text: "older note" }, ...thread];
-    expect((await messageRef(a, { site: "claude", url, siteMessageId: null, text: "OK", peers: withHistory })).key).toBe(refA.key);
-    expect((await messageRef(b, { site: "claude", url, siteMessageId: null, text: "OK", peers: withHistory })).key).toBe(refB.key);
+    expect((await messageRef(a, { site: "claude", url, siteMessageId: null, text: "OK", role: "assistant", peers: withHistory })).key).toBe(refA.key);
+    expect((await messageRef(b, { site: "claude", url, siteMessageId: null, text: "OK", role: "assistant", peers: withHistory })).key).toBe(refB.key);
     const posts = new PostStore("two-ok");
     const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
       if (String(input).includes("/ingest") || String(input).includes("/v1/save")) throw new Error("down");
@@ -800,7 +800,7 @@ describe.skipIf(!ctxLocalDir)("extension client against real http_server.py and 
     expect(ingestCount(await (await fetch(`${control}/seen`)).json()) - upBefore).toBe(1);
 
     const fresh = {} as Element;
-    const created = await messageRef(fresh, { site: "claude", url: "https://claude.ai/new", siteMessageId: null, text: "Hello" });
+    const created = await messageRef(fresh, { site: "claude", url: "https://claude.ai/new", siteMessageId: null, text: "Hello", role: "user" });
     const original = created.key;
     const rekeyPosts = new PostStore("toast-rekey");
     expect((await sendApprovedPost(settings, { raw: "Hello", approved: "Hello summary", role: "user", extId: "x", externalId: original, messageKey: original, pageId: "tab-9", site: "claude", path: "/new", index: 0 }, { api, raw: rawStore, posts: rekeyPosts })).kind).toBe("queued");
@@ -828,7 +828,7 @@ describe.skipIf(!ctxLocalDir)("extension client against real http_server.py and 
       live.delete(element);
     };
     const see = (element: Element, text: string, peers: MessagePeer[]) =>
-      messageRef(element, { site: "claude", url, siteMessageId: null, text, peers });
+      messageRef(element, { site: "claude", url, siteMessageId: null, text, role: "assistant", peers });
     let up = false;
     const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
       if (!up && (String(input).includes("/ingest") || String(input).includes("/v1/save"))) throw new Error("down");
@@ -953,7 +953,7 @@ describe.skipIf(!ctxLocalDir)("extension client against real http_server.py and 
       live.delete(element);
     };
     const see = (element: Element, text: string, peers: MessagePeer[]) =>
-      messageRef(element, { site: "claude", url, siteMessageId: null, text, peers });
+      messageRef(element, { site: "claude", url, siteMessageId: null, text, role: "assistant", peers });
     const prompt = make("ask");
     const oldB = make("OK");
     const original = await see(oldB, "OK", [{ element: prompt, text: "ask" }, { element: oldB, text: "OK" }]);
@@ -996,9 +996,9 @@ describe.skipIf(!ctxLocalDir)("extension client against real http_server.py and 
 
     const here = make("Nav");
     const hereKey = await see(here, "Nav", [{ element: here, text: "Nav" }]);
-    const queried = await messageRef(here, { site: "claude", url: `${url}?x=1#h`, siteMessageId: null, text: "Nav" });
+    const queried = await messageRef(here, { site: "claude", url: `${url}?x=1#h`, siteMessageId: null, text: "Nav", role: "assistant" });
     expect(queried.key).toBe(hereKey.key);
-    const elsewhere = await messageRef({} as Element, { site: "claude", url: "https://claude.ai/chat/other-chat", siteMessageId: null, text: "Nav" });
+    const elsewhere = await messageRef({} as Element, { site: "claude", url: "https://claude.ai/chat/other-chat", siteMessageId: null, text: "Nav", role: "assistant" });
     expect(elsewhere.key).not.toBe(hereKey.key);
   });
 
@@ -1009,7 +1009,7 @@ describe.skipIf(!ctxLocalDir)("extension client against real http_server.py and 
     const prompt = {} as Element;
     const reply = {} as Element;
     const see = (element: Element, text: string, peers: MessagePeer[]) =>
-      messageRef(element, { site: "claude", url, siteMessageId: null, text, peers });
+      messageRef(element, { site: "claude", url, siteMessageId: null, text, role: "assistant", peers });
     const basePeers = [{ element: prompt, text: "ask" }, { element: reply, text: "answer" }];
     const key = await see(reply, "answer", basePeers);
     const edited = await see(reply, "answer", [{ element: prompt, text: "ask edited" }, { element: reply, text: "answer" }]);
@@ -1099,6 +1099,7 @@ describe.skipIf(!ctxLocalDir)("extension client against real http_server.py and 
       site: job.site,
       text: job.raw,
       at: job.enqueuedAt,
+      status: "waiting" as const,
     }));
     const rebound = bindStoredMessage({ contentKey: grownKey, site: "chatgpt", path, role: "assistant", text: "partial plus more text", stored });
     const reloaded = bindStoredMessage({ contentKey: grownKey, site: "chatgpt", path, role: "assistant", text: "partial plus more text", stored });
@@ -1127,8 +1128,8 @@ describe.skipIf(!ctxLocalDir)("extension client against real http_server.py and 
 
   it("treats a trailing newline and a shifted position as the same message", async () => {
     const url = "https://claude.ai/chat/abc12345";
-    const key = await stableMessageKey({ site: "claude", url, text: "X", siteMessageId: null });
-    expect(await stableMessageKey({ site: "claude", url, text: "X\n", siteMessageId: null })).toBe(key);
+    const key = await stableMessageKey({ site: "claude", url, text: "X", siteMessageId: null, role: "user" });
+    expect(await stableMessageKey({ site: "claude", url, text: "X\n", siteMessageId: null, role: "user" })).toBe(key);
     const posts = new PostStore("stable-key");
     const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
       if (String(input).includes("/ingest")) throw new Error("down");

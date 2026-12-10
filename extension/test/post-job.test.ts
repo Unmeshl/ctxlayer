@@ -6,7 +6,7 @@ import { MAX_AGE_MS } from "../src/raw/queue";
 import { POST_COPY, waitingPopupLine, waitingToast } from "../src/domain/post-copy";
 import { flushPostJobs, sendApprovedPost } from "../src/background/actions";
 import { postSurface, stepPost, type PostJob } from "../src/posts/job";
-import { PostStore } from "../src/posts/store";
+import { messageSurface, PostStore } from "../src/posts/store";
 import { DEFAULT_SETTINGS } from "../src/shared/settings";
 import { renderPopup } from "../src/ui/popup-view";
 
@@ -176,6 +176,40 @@ describe("queued post job", () => {
     const waiting = await posts.waiting();
     expect(waiting.map((item) => item.messageKey)).toEqual(["claude\u001fmsg-stuck"]);
     expect(waiting[0]?.nextAttemptAt ?? 0).toBeGreaterThan(Date.now());
+  });
+
+  it("post again after a 409 creates a new job and ingests once", async () => {
+    const settings = { ...DEFAULT_SETTINGS, credential: "t", serverUrl: "http://127.0.0.1:9", thread: "room-1" };
+    const pointer = {
+      v: 1 as const, store_id: "s", device_id: "d", thread: "room-1", msg_id_from: 8, msg_id_to: 8, sha256: "ab", scope: "personal" as const, layer_id: "user:forge",
+    };
+    let ingests = 0;
+    let saves = 0;
+    const posts = new PostStore("again-409");
+    const key = "chatgpt\u001f/c/abc\u001fassistant\u001fagain";
+    const api = { ingestSummary: async () => { ingests += 1; return { id: 1, duplicate: false }; } };
+    const raw = {
+      saveNow: async () => {
+        saves += 1;
+        if (saves === 1) throw new HttpError(409, { error: { code: "ext_id_conflict", message: "exists", details: { local_id: 9 } } });
+        return { localId: 8, created: true, queued: false, duplicate: false, layerId: "user:forge", scope: "personal" as const };
+      },
+      makePointer: async () => pointer,
+    };
+    const input = { raw: "the reply", approved: "the reply summary", role: "assistant" as const, extId: "x", externalId: key, messageKey: key };
+    const failed = await sendApprovedPost(settings, input, { api, raw, posts });
+    expect(failed.kind).toBe("failed");
+    const failedId = (await posts.list()).find((item) => item.status === "failed")?.key;
+    expect(failedId).toBeTruthy();
+    const again = await sendApprovedPost(settings, { ...input, again: true }, { api, raw, posts });
+    expect(again.kind).toBe("posted");
+    expect(ingests).toBe(1);
+    const state = await posts.load();
+    expect(messageSurface(state, key)).toBe("posted");
+    const sent = state.records.find((item) => item.outcome === "sent");
+    expect(sent?.key).toBeTruthy();
+    expect(sent?.key).not.toBe(failedId);
+    expect((await posts.list()).some((item) => item.status === "failed")).toBe(false);
   });
 
   it("shows the popup count and the queued sentences", () => {

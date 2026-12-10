@@ -212,7 +212,7 @@ async function mount(site: SiteId, selectors: SiteSelectors, status: PageStatus,
   for (const row of rows) {
     if (!row.ready) continue;
     live.add(row.pillKey);
-    mountPost(site, status, row.message, row.messageKey, row.jobId, row.pillKey, hosts);
+    mountPost(site, status, row.message, row.messageKey, row.pillKey, hosts);
     if (shouldAutoPreview(status.autoSave, row.message.role, seenAuto.has(row.messageKey))) {
       seenAuto.add(row.messageKey);
       const host = hosts.get(row.pillKey);
@@ -270,6 +270,7 @@ function storedMessages(site: string, status: PageStatus): StoredMessage[] {
       site,
       text: post.raw || "",
       at: post.postedAt || post.queuedAt || 0,
+      status: post.status,
     }];
   });
 }
@@ -290,6 +291,8 @@ async function resolveBlockKey(
     path: conversationIdFromUrl(location.href),
     role,
     text,
+    siteMessageId,
+    element: block,
     stored: storedMessages(site, status),
   });
   if (bound.messageKey !== ref.key) {
@@ -299,9 +302,8 @@ async function resolveBlockKey(
   return { messageKey: resolveMessageKey(block, ref.key, liveMessageKeys), jobId: bound.jobId };
 }
 
-function mountPost(site: SiteId, status: PageStatus, message: ChatMessage, messageKey: string, jobId: string, key: string, hosts: Map<string, HTMLElement>): void {
+function mountPost(site: SiteId, status: PageStatus, message: ChatMessage, messageKey: string, key: string, hosts: Map<string, HTMLElement>): void {
   let host = hosts.get(key);
-  const created = !host;
   if (!host) {
     host = makeHost(key);
     hosts.set(key, host);
@@ -319,10 +321,6 @@ function mountPost(site: SiteId, status: PageStatus, message: ChatMessage, messa
   if (pill) {
     if (tracked) paintTrackedPill(pill, tracked);
     else if (!pill.classList.contains("busy")) restorePill(pill, status);
-  }
-  if (created && tracked?.status === "waiting" && host.shadowRoot) {
-    const id = tracked.jobId || tracked.externalId || jobId;
-    if (id) showWaitingToast(host.shadowRoot, tracked.room || status.room, id);
   }
   if (message.actionRow) {
     host.className = "layer";
@@ -891,6 +889,8 @@ function openExpired(root: ShadowRoot, site: SiteId, status: PageStatus, selecto
 }
 
 async function cancelQueued(root: ShadowRoot, key: string, pill: Element | null, room = ""): Promise<void> {
+  root.querySelector(".pop")?.remove();
+  root.querySelector("button")?.setAttribute("aria-expanded", "false");
   const result = (await chrome.runtime.sendMessage({ type: "cancel-post", messageKey: key })) as { kind?: string; at?: number | null };
   if (result?.kind === "not_found") {
     await refreshPill();

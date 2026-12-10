@@ -1,4 +1,4 @@
-import { conversationIdFromUrl, isNewChatPath, normalizeMessageText, stableMessageKey } from "./external-id";
+import { conversationIdFromUrl, isNewChatPath, messageRole, normalizeMessageText, stableMessageKey } from "./external-id";
 
 /**
  * Identity (spec v1.5) is site + conversation path + role + normalized text.
@@ -9,10 +9,10 @@ import { conversationIdFromUrl, isNewChatPath, normalizeMessageText, stableMessa
  * original job. The edited text is a different message, and the original can
  * only be canceled from the popup review.
  *
- * A fresh element with no record under its content key binds to the newest
- * stored job in this conversation and role whose confirm-time text is a prefix
- * of the current text. The binding is read from stored job data, so a re-render
- * or a reload still finds it.
+ * A fresh id-less element binds by prefix only to a live queued job from the
+ * last 5 minutes, and only when no connected element still holds that job.
+ * The prefix must end on a word boundary. Posted, failed, and canceled records
+ * match only when the content key is exact. A site message id never prefix-binds.
  */
 
 /** The key for one chat element. */
@@ -28,7 +28,10 @@ export interface MessagePeer {
   role?: string;
 }
 
-/** A queued job or a posted/terminal record the page can bind a fresh element to. */
+/** How long a queued job may be reattached to a replacement of its own element. */
+export const PREFIX_BIND_MS = 5 * 60 * 1000;
+
+/** A queued job or a posted record the page can match. Prefix binding uses only status "waiting". */
 export interface StoredMessage {
   messageKey: string;
   jobId: string;
@@ -37,11 +40,14 @@ export interface StoredMessage {
   site: string;
   text: string;
   at: number;
+  status: "waiting" | "failed" | "expired" | "posted";
 }
 
 const last = new WeakMap<Element, MessageRef>();
 /** The job key captured when this element queued or posted. Dies with the element. */
 const jobs = new WeakMap<Element, string>();
+/** Connected elements that already hold a job. A new reply must not take their key. */
+const owners = new Map<string, Set<Element>>();
 let pass: WeakMap<Element, MessageRef> | null = null;
 
 /** One mutation pass shares one computation. The next pass computes again. */
@@ -70,12 +76,13 @@ export async function messageRef(
   for (const peer of peers) {
     if (pass?.has(peer.element)) continue;
     const siteId = peer.siteMessageId?.trim() || null;
+    const role = siteId ? undefined : messageRole(peer.role ?? input.role);
     const key = await stableMessageKey({
       site: input.site,
       url: input.url,
       siteMessageId: siteId,
       text: peer.text,
-      role: peer.role ?? input.role,
+      role,
     });
     const ref = { key, siteId };
     pass?.set(peer.element, ref);
@@ -84,9 +91,28 @@ export async function messageRef(
   return pass?.get(block) ?? last.get(block)!;
 }
 
+/** The character after a prefix is a break, or the two texts are the same. "Sure" does not match "Surely". */
+export function prefixAtWordBoundary(current: string, prior: string): boolean {
+  if (!prior || !current.startsWith(prior)) return false;
+  if (current.length === prior.length) return true;
+  return /[\s\p{P}]/u.test(current.charAt(prior.length));
+}
+
+function jobHeldByOther(jobKey: string, element?: Element): boolean {
+  const set = owners.get(jobKey);
+  if (!set) return false;
+  for (const held of set) {
+    if (element && held === element) continue;
+    if (held.isConnected !== false) return true;
+  }
+  return false;
+}
+
 /**
- * No record under the content key: bind the newest same-role job in this
- * conversation whose confirm-time text is a prefix of the current text.
+ * Exact content key always wins, including a posted record.
+ * A prefix binds only an id-less message to a live queued job from the last
+ * 5 minutes, when that job's element is gone (or this is the same element)
+ * and the next character is whitespace or punctuation.
  */
 export function bindStoredMessage(input: {
   contentKey: string;
@@ -94,18 +120,25 @@ export function bindStoredMessage(input: {
   path: string;
   role: string;
   text: string;
+  siteMessageId?: string | null;
+  element?: Element;
+  now?: number;
   stored: StoredMessage[];
 }): { messageKey: string; jobId: string } {
   const direct = input.stored.find((item) => item.messageKey === input.contentKey);
   if (direct) return { messageKey: direct.messageKey, jobId: direct.jobId };
+  if (input.siteMessageId?.trim()) return { messageKey: input.contentKey, jobId: "" };
+  const now = input.now ?? Date.now();
   const current = normalizeMessageText(input.text);
   const path = conversationIdFromUrl(input.path);
   const matches = input.stored.filter((item) => {
+    if (item.status !== "waiting") return false;
     if (item.site !== input.site || item.role !== input.role) return false;
     if (conversationIdFromUrl(item.path) !== path) return false;
+    if (!item.at || now - item.at > PREFIX_BIND_MS || now < item.at) return false;
+    if (jobHeldByOther(item.messageKey, input.element)) return false;
     const prior = normalizeMessageText(item.text);
-    if (!prior) return false;
-    return current.startsWith(prior);
+    return prefixAtWordBoundary(current, prior);
   });
   matches.sort((a, b) => b.at - a.at);
   const best = matches[0];
@@ -119,7 +152,13 @@ export function readMessageRef(block: Element): MessageRef | null {
 
 /** Set when this element queues or posts. The next pass still computes the content key separately. */
 export function rememberJob(element: Element, jobKey: string): void {
-  if (jobKey) jobs.set(element, jobKey);
+  if (!jobKey) return;
+  const previous = jobs.get(element);
+  if (previous && previous !== jobKey) owners.get(previous)?.delete(element);
+  jobs.set(element, jobKey);
+  const held = owners.get(jobKey) ?? new Set<Element>();
+  held.add(element);
+  owners.set(jobKey, held);
 }
 
 export function rememberedJob(element: Element): string | null {
@@ -168,4 +207,5 @@ export function rekeyMessageRefs(
 /** Test isolation. The next pass computes from the text again. Job pointers stay on their elements. */
 export function resetMessageRefCounts(): void {
   pass = null;
+  owners.clear();
 }
