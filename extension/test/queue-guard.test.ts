@@ -1,0 +1,114 @@
+import { readFileSync, readdirSync, statSync } from "node:fs";
+import path from "node:path";
+import { describe, expect, it } from "vitest";
+import { flushPostJobs } from "../src/background/actions";
+import { PostStore, queueStorageKey, type QueueState } from "../src/posts/store";
+import { DEFAULT_SETTINGS } from "../src/shared/settings";
+import type { PostJob } from "../src/posts/job";
+
+function sources(dir: string): string[] {
+  const out: string[] = [];
+  for (const name of readdirSync(dir)) {
+    const full = path.join(dir, name);
+    if (statSync(full).isDirectory()) out.push(...sources(full));
+    else if (name.endsWith(".ts")) out.push(full);
+  }
+  return out;
+}
+
+describe("queue storage", () => {
+  it("only store.ts names the queue key", () => {
+    const root = path.join(process.cwd(), "src");
+    const hits = sources(root).filter((file) => {
+      if (file.endsWith(`${path.sep}posts${path.sep}store.ts`)) return false;
+      const text = readFileSync(file, "utf8");
+      return text.includes("ctxlayer.queue") || text.includes(".jobEnds") || text.includes("queueStorageKey");
+    });
+    expect(hits).toEqual([]);
+  });
+
+  it("writes a cancel as one set, and a canceled-plus-waiting job does not spin or send", async () => {
+    const data: Record<string, unknown> = {};
+    let sets = 0;
+    let gets = 0;
+    const bag = {
+      async get(keys: string[]) {
+        gets += 1;
+        const out: Record<string, unknown> = {};
+        for (const key of keys) if (key in data) out[key] = data[key];
+        return out;
+      },
+      async set(items: Record<string, unknown>) {
+        sets += 1;
+        Object.assign(data, items);
+      },
+    };
+    const posts = new PostStore("atomic", bag);
+    await posts.put(waiting("gone"));
+    const before = sets;
+    await posts.complete("gone", "canceled", null);
+    expect(sets - before).toBe(1);
+    const saved = data[queueStorageKey("atomic")] as QueueState;
+    expect(saved.records.find((item) => item.key === "gone")?.outcome).toBe("canceled");
+    expect(saved.jobs.find((job) => job.key === "gone")).toBeUndefined();
+
+    const torn: Record<string, unknown> = {};
+    let tornGets = 0;
+    const tornBag = {
+      async get(keys: string[]) {
+        tornGets += 1;
+        const out: Record<string, unknown> = {};
+        for (const key of keys) if (key in torn) out[key] = torn[key];
+        return out;
+      },
+      async set(items: Record<string, unknown>) {
+        Object.assign(torn, items);
+      },
+    };
+    torn[queueStorageKey("torn")] = {
+      jobs: [waiting("stuck")],
+      records: [{ key: "stuck", outcome: "canceled", at: null, until: Date.now() + 60_000 }],
+    };
+    const stuck = new PostStore("torn", tornBag);
+    let ingest = 0;
+    await flushPostJobs(
+      { ...DEFAULT_SETTINGS, credential: "t", serverUrl: "http://127.0.0.1:9", thread: "room" },
+      {
+        posts: stuck,
+        api: { ingestSummary: async () => { ingest += 1; return { id: 1, duplicate: false }; } },
+        raw: {
+          saveNow: async () => { throw new Error("canceled job must not save"); },
+          makePointer: async () => { throw new Error("canceled job must not point"); },
+        },
+      },
+    );
+    expect(ingest).toBe(0);
+    expect(tornGets).toBeLessThan(20);
+    expect((await stuck.list()).some((job) => job.key === "stuck" && job.status === "waiting")).toBe(false);
+  });
+});
+
+function waiting(key: string): PostJob {
+  return {
+    key,
+    externalId: key,
+    extId: key,
+    thread: "room",
+    role: "user",
+    raw: "raw",
+    summary: "summary",
+    scope: "",
+    layerId: "",
+    site: "claude",
+    path: "/chat",
+    index: 1,
+    generation: 0,
+    enqueuedAt: Date.now(),
+    phase: "save",
+    localId: null,
+    pointer: null,
+    status: "waiting",
+    failReason: "",
+    sentAt: null,
+  };
+}

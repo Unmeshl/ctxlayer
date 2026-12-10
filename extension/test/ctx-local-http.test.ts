@@ -555,6 +555,125 @@ describe("extension client against real http_server.py and mockctx", () => {
     expect(ingestCount(await (await fetch(`${control}/seen`)).json()) - before).toBe(0);
   });
 
+  it("retries a failed job during another ingest without posting that job twice", async () => {
+    const posts = new PostStore("retry-during");
+    let ingestStarted: () => void = () => undefined;
+    const started = new Promise<void>((resolve) => {
+      ingestStarted = resolve;
+    });
+    const counts = new Map<string, number>();
+    const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes("/ingest")) {
+        const body = JSON.parse(String(init?.body ?? "{}")) as { external_id?: string };
+        const id = body.external_id ?? "";
+        counts.set(id, (counts.get(id) ?? 0) + 1);
+        if (id === "retry-x") {
+          ingestStarted();
+          await new Promise((resolve) => setTimeout(resolve, 400));
+        }
+      }
+      return fetch(input, init);
+    }) as typeof fetch;
+    const baseJob = {
+      thread: "retry-room",
+      role: "user" as const,
+      scope: "" as const,
+      layerId: "",
+      site: "claude",
+      path: "/chat",
+      generation: 0,
+      localId: null,
+      pointer: null,
+      failReason: "" as const,
+      sentAt: null,
+      enqueuedAt: Date.now(),
+    };
+    await posts.put({ ...baseJob, key: "retry-x", externalId: "retry-x", extId: "retry-x", raw: "x raw", summary: "x summary", index: 1, phase: "save", status: "waiting" });
+    await posts.put({ ...baseJob, key: "retry-y", externalId: "retry-y", extId: "retry-y", raw: "y raw", summary: "y summary", index: 2, phase: "save", status: "failed", failReason: "rejected" });
+    const rawStore = new RawStore({ base, token, fetchImpl, queue: new RawQueue(indexedDB, () => Date.now(), "retry-raw") });
+    const api = new CtxApi({ base, token, fetchImpl, sleep: async () => undefined, attempts: 1 });
+    const settings = { ...DEFAULT_SETTINGS, credential: token, serverUrl: base, thread: "retry-room", layerId: "", scope: "" as const };
+    const flushP = flushPostJobs(settings, { api, raw: rawStore, posts });
+    await started;
+    await posts.markWaiting("retry-y");
+    await flushP;
+    expect(counts.get("retry-x") ?? 0).toBe(1);
+    expect((await posts.list()).some((job) => job.key === "retry-x")).toBe(false);
+  });
+
+  it("posts again after cancel, and post again drops the expired sibling", async () => {
+    const posts = new PostStore("post-again");
+    await posts.put({
+      key: "again-ext",
+      externalId: "again-ext",
+      extId: "again",
+      thread: "again-room",
+      role: "user",
+      raw: "again raw",
+      summary: "again summary",
+      scope: "",
+      layerId: "",
+      site: "claude",
+      path: "/chat",
+      index: 3,
+      generation: 0,
+      enqueuedAt: Date.now(),
+      phase: "save",
+      localId: null,
+      pointer: null,
+      status: "waiting",
+      failReason: "",
+      sentAt: null,
+    });
+    const rawStore = new RawStore({ base, token, queue: new RawQueue(indexedDB, () => Date.now(), "again-raw") });
+    const api = new CtxApi({ base, token, sleep: async () => undefined, attempts: 1 });
+    const settings = { ...DEFAULT_SETTINGS, credential: token, serverUrl: base, thread: "again-room", layerId: "", scope: "" as const };
+    await cancelQueuedJob(posts, "again-ext");
+    const before = ingestCount(await (await fetch(`${control}/seen`)).json());
+    const posted = await sendApprovedPost(
+      settings,
+      { raw: "again raw", approved: "again summary", role: "user", extId: "again", externalId: "again-ext", site: "claude", path: "/chat", index: 3, generation: 0 },
+      { api, raw: rawStore, posts },
+    );
+    expect(posted.kind).toBe("posted");
+    expect(ingestCount(await (await fetch(`${control}/seen`)).json()) - before).toBe(1);
+
+    const expired = new PostStore("drop-expired");
+    await expired.put({
+      key: "old-sib",
+      externalId: "old-sib",
+      extId: "old-sib",
+      thread: "sib-room",
+      role: "user",
+      raw: "sib raw",
+      summary: "sib summary",
+      scope: "",
+      layerId: "",
+      site: "claude",
+      path: "/chat",
+      index: 4,
+      generation: 0,
+      enqueuedAt: Date.now() - 25 * 60 * 60 * 1000,
+      phase: "save",
+      localId: null,
+      pointer: null,
+      status: "waiting",
+      failReason: "",
+      sentAt: null,
+    });
+    const sibRaw = new RawStore({ base, token, queue: new RawQueue(indexedDB, () => Date.now(), "sib-raw") });
+    const sibApi = new CtxApi({ base, token, sleep: async () => undefined, attempts: 1 });
+    await flushPostJobs({ ...settings, thread: "sib-room" }, { api: sibApi, raw: sibRaw, posts: expired, now: Date.now() });
+    expect((await expired.list()).some((job) => job.status === "expired")).toBe(true);
+    await sendApprovedPost(
+      { ...settings, thread: "sib-room" },
+      { raw: "sib raw", approved: "sib again", role: "user", extId: "sib2", externalId: "sib-gen-1", site: "claude", path: "/chat", index: 4, generation: 1 },
+      { api: sibApi, raw: sibRaw, posts: expired },
+    );
+    expect((await expired.list()).filter((job) => job.status === "expired")).toEqual([]);
+  });
+
   it("reports can't reach on 502 and when the server is gone", async () => {
     await act({ action: "stop-upstream" });
     const upstream = await probeServer({ url: base, token, room: "studio-chat", timeoutMs: 2000 });

@@ -1,7 +1,8 @@
 import { CtxApi } from "../api/client";
 import { formatClock, formatInsert, type InsertDraft } from "../domain/format";
+import { messageExternalId } from "../domain/external-id";
 import { stepPost, type FailReason, type PostJob } from "../posts/job";
-import { type PostStore, withQueueLock } from "../posts/store";
+import { dropJob, enqueue, finish, recordOf, withQueue, type PostStore, type QueueState } from "../posts/store";
 import type { RawStore, SaveInput } from "../raw/client";
 import { POST_CAP } from "../shared/settings";
 import type { Settings } from "../shared/types";
@@ -72,11 +73,11 @@ export async function sendApprovedPost(
   if (!settings.thread) throw new Error("missing-thread");
   if (!input.approved.trim()) throw new Error("no-turns");
   const now = deps.now ?? Date.now();
-  const existing = await deps.posts.get(input.externalId);
-  const job: PostJob = existing ?? {
-    key: input.externalId,
-    externalId: input.externalId,
-    extId: input.extId,
+  const opened = await openExternalId(deps.posts, input);
+  const job: PostJob = {
+    key: opened.externalId,
+    externalId: opened.externalId,
+    extId: opened.externalId.slice(0, 24),
     thread: settings.thread,
     role: input.role,
     raw: input.raw,
@@ -86,7 +87,7 @@ export async function sendApprovedPost(
     site: input.site ?? "",
     path: input.path ?? "",
     index: input.index ?? 0,
-    generation: input.generation ?? 0,
+    generation: opened.generation,
     enqueuedAt: now,
     phase: "save",
     localId: null,
@@ -95,17 +96,39 @@ export async function sendApprovedPost(
     failReason: "",
     sentAt: null,
   };
-  const stored = await withQueueLock(async () => {
-    await dropExpiredSiblings(deps.posts, job);
-    return deps.posts.ensureWaiting(job);
+  const stored = await withQueue(deps.posts, async (state) => {
+    dropExpiredSiblings(state, job);
+    return enqueue(state, job, now);
   });
   if (!stored) return settleReportedPost(job.key, { sent: [], failed: null, expired: [] }, deps.posts);
   const report = await flushPostJobs(settings, deps);
   return settleReportedPost(stored.key, report, deps.posts);
 }
 
+/** A canceled job keeps its record. The next post of that message is a new id, so the old record cannot block it. */
+async function openExternalId(
+  posts: PostStore,
+  input: { externalId: string; raw: string; site?: string; path?: string; index?: number; generation?: number },
+): Promise<{ externalId: string; generation: number }> {
+  let generation = input.generation ?? 0;
+  let externalId = input.externalId;
+  for (let step = 0; step < 8; step += 1) {
+    const end = await posts.endOf(externalId);
+    if (end?.outcome !== "canceled") return { externalId, generation };
+    generation += 1;
+    externalId = await messageExternalId({
+      site: input.site ?? "",
+      path: input.path ?? "",
+      index: input.index ?? 0,
+      text: input.raw,
+      generation,
+    });
+  }
+  return { externalId, generation };
+}
+
 export async function cancelQueuedJob(posts: PostStore, key: string): Promise<PostResult> {
-  const kind = await withQueueLock(() => posts.cancel(key));
+  const kind = await posts.cancel(key);
   if (kind === "already_posted") {
     const end = await posts.endOf(key);
     return { kind: "already_posted", at: end?.at ?? null };
@@ -122,7 +145,7 @@ export async function flushPostJobs(
   let failed: PostJob | null = null;
   const paused = new Set<string>();
   for (;;) {
-    const step = await withQueueLock(() => runOne(settings, deps, paused));
+    const step = await withQueue(deps.posts, (state) => runOne(state, settings, deps, paused));
     if (step.type === "empty" || step.type === "paused") break;
     if (step.type === "done") sent.push(step.job);
     else if (step.type === "expired") expired.push(step.job);
@@ -135,24 +158,33 @@ export async function flushPostJobs(
 }
 
 async function runOne(
+  state: QueueState,
   settings: Settings,
   deps: { api: Pick<CtxApi, "ingestSummary">; raw: Pick<RawStore, "saveNow" | "makePointer">; posts: PostStore; now?: number },
   paused: Set<string>,
-): Promise<{ type: "empty" | "paused" | "skipped" } | { type: "done" | "expired" | "failed"; job: PostJob }> {
+): Promise<{ type: "empty" | "paused" | "dropped" } | { type: "done" | "expired" | "failed"; job: PostJob }> {
   const now = deps.now ?? Date.now();
-  const waiting = (await deps.posts.waiting()).filter((job) => !paused.has(job.key));
+  const waiting = state.jobs.filter((job) => job.status === "waiting" && !paused.has(job.key)).sort((a, b) => a.enqueuedAt - b.enqueuedAt);
   const job = waiting[0];
   if (!job) return { type: "empty" };
-  const outcome = await stepPost(job, postDeps(settings, deps, now));
+  if (recordOf(state, job.key, now)?.outcome === "canceled") {
+    dropJob(state, job.key);
+    return { type: "dropped" };
+  }
+  const outcome = await stepPost(job, postDeps(state, settings, deps, now));
   if (outcome.type === "done") return { type: "done", job: outcome.job };
   if (outcome.type === "expired") return { type: "expired", job: outcome.job };
   if (outcome.type === "failed") return { type: "failed", job: outcome.job };
-  if (outcome.type === "canceled") return { type: "skipped" };
+  if (outcome.type === "canceled") {
+    dropJob(state, job.key);
+    return { type: "dropped" };
+  }
   paused.add(outcome.job.key);
   return { type: "paused" };
 }
 
 function postDeps(
+  state: QueueState,
   settings: Settings,
   deps: { api: Pick<CtxApi, "ingestSummary">; raw: Pick<RawStore, "saveNow" | "makePointer">; posts: PostStore },
   now: number,
@@ -160,14 +192,17 @@ function postDeps(
   const lineChars = new TrimmedExtractiveSummarizer().lineChars;
   return {
     now,
-    put: (job: PostJob) => deps.posts.put(job),
-    remove: (key: string, sentAt?: number | null) =>
-      sentAt == null ? deps.posts.complete(key, "expired", null) : deps.posts.complete(key, "sent", sentAt),
+    put: async (job: PostJob) => {
+      const at = state.jobs.findIndex((item) => item.key === job.key);
+      if (at >= 0) state.jobs[at] = job;
+      else state.jobs.push(job);
+    },
+    remove: async (key: string, sentAt?: number | null) => {
+      finish(state, key, sentAt == null ? "expired" : "sent", sentAt ?? null, now);
+    },
     stillOpen: async (key: string) => {
-      const end = await deps.posts.endOf(key);
-      if (end?.outcome === "canceled") return false;
-      const job = await deps.posts.get(key);
-      return job?.status === "waiting";
+      if (recordOf(state, key, now)?.outcome === "canceled") return false;
+      return state.jobs.find((job) => job.key === key)?.status === "waiting";
     },
     save: async (job: PostJob) => {
       const save: SaveInput = {
@@ -197,12 +232,10 @@ function postDeps(
   };
 }
 
-async function dropExpiredSiblings(posts: PostStore, job: PostJob): Promise<void> {
-  for (const other of await posts.list()) {
-    if (other.key !== job.key && other.status === "expired" && other.site === job.site && other.path === job.path && other.index === job.index) {
-      await posts.complete(other.key, "expired", null);
-    }
-  }
+function dropExpiredSiblings(state: QueueState, job: PostJob): void {
+  state.jobs = state.jobs.filter(
+    (other) => !(other.key !== job.key && other.status === "expired" && other.site === job.site && other.path === job.path && other.index === job.index),
+  );
 }
 
 /** The flush we just awaited, then the terminal record. A missing job is not posted. */

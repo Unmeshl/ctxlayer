@@ -613,11 +613,8 @@ async function cancelPost(key: string): Promise<Record<string, unknown>> {
 
 async function retryPost(key: string): Promise<Record<string, unknown>> {
   const store = posts();
-  const job = await store.get(key);
+  const job = await store.markWaiting(key);
   if (!job) return { kind: "queued", ok: false };
-  job.status = "waiting";
-  job.failReason = "";
-  await store.put(job);
   const settings = await load();
   const report = await flushPostJobs(settings, { api: api(settings), raw: rawStore(settings), posts: store });
   const result = await settleReportedPost(key, report, store);
@@ -735,7 +732,7 @@ async function deleteQueue(): Promise<void> {
       req.onerror = () => resolve();
       req.onblocked = () => resolve();
     });
-  await chrome.storage.local.remove(["ctxlayer.queue", "ctxlayer.jobEnds"]);
+  await posts().clear();
   await Promise.all([drop("ctxlayer-raw"), drop("ctxlayer-posts")]);
 }
 

@@ -11,116 +11,156 @@ export interface JobEnd {
   until: number;
 }
 
+/** The whole queue. One storage value, so a finish cannot tear a record away from its job. */
+export interface QueueState {
+  jobs: PostJob[];
+  records: JobEnd[];
+}
+
 interface Bag {
   get(keys: string[]): Promise<Record<string, unknown>>;
   set(items: Record<string, unknown>): Promise<void>;
 }
 
+export function queueStorageKey(name = "ctxlayer"): string {
+  return `${name}.queue`;
+}
+
 /**
- * The post queue and its terminal records live in chrome.storage.local.
+ * The only way to change the queue. Takes the Web Lock, reads the one key, runs fn, writes that key once.
+ */
+export async function withQueue<T>(store: PostStore, fn: (state: QueueState) => Promise<T>): Promise<T> {
+  return withQueueLock(async () => {
+    const state = await store.load();
+    const result = await fn(state);
+    await store.save(state);
+    return result;
+  });
+}
+
+export function recordOf(state: QueueState, key: string, now = Date.now()): JobEnd | null {
+  return state.records.find((item) => item.key === key && item.until > now) ?? null;
+}
+
+/** A sent record blocks the same job. A canceled record does not: that job is finished, and a new post uses a new id. */
+export function enqueue(state: QueueState, job: PostJob, now = Date.now()): PostJob | null {
+  const end = recordOf(state, job.key, now);
+  if (end?.outcome === "sent") return null;
+  const existing = state.jobs.find((item) => item.key === job.key);
+  if (existing?.status === "waiting") return existing;
+  const next: PostJob = existing?.status === "failed"
+    ? { ...existing, status: "waiting", failReason: "" }
+    : { ...job, status: "waiting", failReason: "" };
+  state.jobs = state.jobs.filter((item) => item.key !== job.key);
+  state.jobs.push(next);
+  return next;
+}
+
+/** Remember how a job ended, in this state object. A canceled record is never replaced. */
+export function finish(state: QueueState, key: string, outcome: JobEnd["outcome"], at: number | null, now = Date.now()): void {
+  const prior = recordOf(state, key, now);
+  if (!(prior?.outcome === "canceled" && outcome !== "canceled")) {
+    state.records = state.records.filter((item) => item.key !== key || item.until <= now);
+    state.records.push({ key, outcome, at: outcome === "sent" ? at : null, until: now + TERMINAL_TTL_MS });
+  }
+  if (outcome === "expired") {
+    state.jobs = state.jobs.map((job) => (job.key === key ? { ...job, status: "expired" as const } : job));
+    return;
+  }
+  state.jobs = state.jobs.filter((job) => job.key !== key);
+}
+
+export function dropJob(state: QueueState, key: string): void {
+  state.jobs = state.jobs.filter((job) => job.key !== key);
+}
+
+/**
+ * The post queue lives in chrome.storage.local under one key.
  * Pass a bag in tests. Two stores with the same name share that bag.
  */
 export class PostStore {
   private readonly bag: Bag;
-  private readonly queueKey: string;
-  private readonly endsKey: string;
+  private readonly key: string;
 
   constructor(name = "ctxlayer", bag?: Bag) {
-    this.queueKey = `${name}.queue`;
-    this.endsKey = `${name}.jobEnds`;
+    this.key = queueStorageKey(name);
     this.bag = bag ?? defaultBag(name);
   }
 
-  list(): Promise<PostJob[]> {
-    return this.readJobs();
+  async load(): Promise<QueueState> {
+    const bag = await this.bag.get([this.key]);
+    const value = bag[this.key];
+    if (!value || typeof value !== "object") return { jobs: [], records: [] };
+    const row = value as Partial<QueueState>;
+    return {
+      jobs: Array.isArray(row.jobs) ? row.jobs : [],
+      records: Array.isArray(row.records) ? row.records : [],
+    };
   }
 
-  waiting(): Promise<PostJob[]> {
-    return this.readJobs().then((jobs) => jobs.filter((job) => job.status === "waiting").sort((a, b) => a.enqueuedAt - b.enqueuedAt));
+  async save(state: QueueState): Promise<void> {
+    await this.bag.set({ [this.key]: { jobs: state.jobs, records: state.records } });
   }
 
-  get(key: string): Promise<PostJob | null> {
-    return this.readJobs().then((jobs) => jobs.find((job) => job.key === key) ?? null);
+  async list(): Promise<PostJob[]> {
+    return (await this.load()).jobs;
+  }
+
+  async waiting(): Promise<PostJob[]> {
+    return (await this.list()).filter((job) => job.status === "waiting").sort((a, b) => a.enqueuedAt - b.enqueuedAt);
+  }
+
+  async get(key: string): Promise<PostJob | null> {
+    return (await this.list()).find((job) => job.key === key) ?? null;
+  }
+
+  async endOf(key: string, now = Date.now()): Promise<JobEnd | null> {
+    return recordOf(await this.load(), key, now);
   }
 
   put(job: PostJob): Promise<void> {
-    return this.writeJobs((jobs) => {
-      const rest = jobs.filter((item) => item.key !== job.key);
-      rest.push(job);
-      return rest;
+    return withQueue(this, async (state) => {
+      state.jobs = state.jobs.filter((item) => item.key !== job.key);
+      state.jobs.push(job);
     });
   }
 
-  /** Record a job the user approved. A waiting job is left as it is. A sent job is not created again. */
-  async ensureWaiting(job: PostJob): Promise<PostJob | null> {
-    const end = await this.endOf(job.key);
-    if (end?.outcome === "sent" || end?.outcome === "canceled") return null;
-    const existing = await this.get(job.key);
-    if (existing?.status === "waiting") return existing;
-    const next: PostJob = existing?.status === "failed"
-      ? { ...existing, status: "waiting", failReason: "" }
-      : { ...job, status: "waiting", failReason: "" };
-    await this.put(next);
-    return next;
+  complete(key: string, outcome: JobEnd["outcome"], at: number | null, now = Date.now()): Promise<void> {
+    return withQueue(this, async (state) => {
+      finish(state, key, outcome, at, now);
+    });
   }
 
-  /**
-   * Remember how a job ended. A canceled record is never replaced.
-   * Sent and canceled remove the job. Expired keeps it so the pill can still show it, but it is not waiting.
-   */
-  async complete(key: string, outcome: JobEnd["outcome"], at: number | null, now = Date.now()): Promise<void> {
-    const ends = await this.readEnds();
-    const prior = ends.find((item) => item.key === key && item.until > now);
-    const keepCanceled = prior?.outcome === "canceled" && outcome !== "canceled";
-    if (!keepCanceled) {
-      const next = ends.filter((item) => item.key !== key || item.until <= now);
-      next.push({ key, outcome, at: outcome === "sent" ? at : null, until: now + TERMINAL_TTL_MS });
-      await this.writeEnds(next);
-    }
-    if (outcome === "expired") {
-      await this.writeJobs((jobs) => jobs.map((job) => (job.key === key ? { ...job, status: "expired" as const } : job)));
-      return;
-    }
-    await this.writeJobs((jobs) => jobs.filter((job) => job.key !== key));
+  /** Failed Try again. Same locked read-modify-write as every other queue change. */
+  markWaiting(key: string): Promise<PostJob | null> {
+    return withQueue(this, async (state) => {
+      const job = state.jobs.find((item) => item.key === key);
+      if (!job || job.status !== "failed") return null;
+      if (recordOf(state, key)?.outcome === "sent") return null;
+      job.status = "waiting";
+      job.failReason = "";
+      return job;
+    });
   }
 
-  endOf(key: string, now = Date.now()): Promise<JobEnd | null> {
-    return this.readEnds().then((ends) => ends.find((item) => item.key === key && item.until > now) ?? null);
+  /** Cancel under the queue lock. Already accepted by the server stays sent. */
+  cancel(key: string): Promise<"canceled" | "already_posted"> {
+    return withQueue(this, async (state) => {
+      if (recordOf(state, key)?.outcome === "sent") return "already_posted";
+      const job = state.jobs.find((item) => item.key === key);
+      if (!job) return "canceled";
+      finish(state, key, "canceled", null);
+      return "canceled";
+    });
   }
 
-  /** Cancel under the caller's lock. Already accepted by the server stays sent. */
-  async cancel(key: string): Promise<"canceled" | "already_posted"> {
-    const end = await this.endOf(key);
-    if (end?.outcome === "sent") return "already_posted";
-    const job = await this.get(key);
-    if (!job) return "canceled";
-    await this.complete(key, "canceled", null);
-    return "canceled";
-  }
-
-  private async readJobs(): Promise<PostJob[]> {
-    const bag = await this.bag.get([this.queueKey]);
-    const value = bag[this.queueKey];
-    return Array.isArray(value) ? (value as PostJob[]) : [];
-  }
-
-  private async writeJobs(change: (jobs: PostJob[]) => PostJob[]): Promise<void> {
-    const jobs = change(await this.readJobs());
-    await this.bag.set({ [this.queueKey]: jobs });
-  }
-
-  private async readEnds(): Promise<JobEnd[]> {
-    const bag = await this.bag.get([this.endsKey]);
-    const value = bag[this.endsKey];
-    return Array.isArray(value) ? (value as JobEnd[]) : [];
-  }
-
-  private async writeEnds(ends: JobEnd[]): Promise<void> {
-    await this.bag.set({ [this.endsKey]: ends });
+  clear(): Promise<void> {
+    return withQueue(this, async (state) => {
+      state.jobs = [];
+      state.records = [];
+    });
   }
 }
-
-export { withQueueLock };
 
 function defaultBag(name: string): Bag {
   const local = (globalThis as { chrome?: { storage?: { local?: { get: Bag["get"]; set: Bag["set"] } } } }).chrome?.storage?.local;
