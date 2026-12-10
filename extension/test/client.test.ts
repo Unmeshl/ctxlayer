@@ -3,9 +3,11 @@ import { CtxApi } from "../src/api/client";
 import { HttpError } from "../src/shared/errors";
 import { withRetry } from "../src/api/retry";
 import { loadInsertPreview, postPrefill, sendApprovedPost } from "../src/background/actions";
+import { flushWhenOnline, RawStore } from "../src/raw/client";
+import { RawQueue } from "../src/raw/queue";
 import { DEFAULT_SETTINGS } from "../src/shared/settings";
 import type { Settings } from "../src/shared/types";
-import type { RawStore } from "../src/raw/client";
+import "fake-indexeddb/auto";
 
 const TOKEN = "test-agent-credential";
 
@@ -62,11 +64,22 @@ describe("ctxlayer client", () => {
     const rawStore = {
       save: async (message: { body: string }) => {
         saved.push(message.body);
-        return { accepted: true, duplicate: false, blocked: false, reason: "" as const, queued: false };
+        return { localId: 7, created: true, queued: false, duplicate: false };
       },
+      makePointer: async () => ({
+        v: 1 as const,
+        store_id: "s",
+        device_id: "d",
+        thread: "room-1",
+        msg_id_from: 7,
+        msg_id_to: 7,
+        sha256: "ab".repeat(32),
+        scope: "personal" as const,
+        layer_id: "web",
+      }),
     };
     const settings: Settings = { ...DEFAULT_SETTINGS, credential: TOKEN, apiBase: "http://127.0.0.1:9", storeUrl: "http://127.0.0.1:8793", thread: "room-1", deviceId: "dev" };
-    await sendApprovedPost(settings, { raw, approved, role: "assistant", extId: "e1", externalId: "ext-1" }, { api, raw: rawStore as unknown as Pick<RawStore, "save"> });
+    await sendApprovedPost(settings, { raw, approved, role: "assistant", extId: "e1", externalId: "ext-1" }, { api, raw: rawStore as unknown as Pick<RawStore, "save" | "makePointer"> });
     expect(saved).toEqual([raw]);
     expect(ingest).not.toContain(tail);
     expect(ingest).toContain("pointer");
@@ -82,5 +95,34 @@ describe("ctxlayer client", () => {
     expect(preview.draft?.text).toContain("Summary: Sum");
     expect(preview.draft?.text).toContain("[ada 11:52] Hi");
     expect(preview.draft?.text).toContain("[End room context]");
+    expect(preview.draft?.text.startsWith("[Room context")).toBe(true);
+  });
+
+  it("flushes a queued save to /v1/save with the bearer token when the connection is up", async () => {
+    let down = true;
+    const fetchMock = vi.fn(async (url: RequestInfo | URL, init?: RequestInit) => {
+      if (down) throw new Error("down");
+      expect(String(url)).toMatch(/\/v1\/save$/);
+      expect(new Headers(init?.headers).get("authorization")).toBe(`Bearer ${TOKEN}`);
+      const body = JSON.parse(String(init?.body));
+      expect(body).toMatchObject({ thread: "t", author: "user", body: "hello", ext_id: "e", scope: "personal", layer_id: "web" });
+      expect(body).not.toHaveProperty("msg_id");
+      return jsonResponse({ local_id: 3, created: true });
+    });
+    const store = new RawStore({
+      storeUrl: "http://127.0.0.1:8793",
+      apiBase: "http://127.0.0.1:9",
+      token: TOKEN,
+      fetchImpl: fetchMock as typeof fetch,
+      queue: new RawQueue(indexedDB, Date.now, "flush-save"),
+    });
+    const queued = await store.save({ thread: "t", author: "user", body: "hello", ext_id: "e", scope: "personal", layer_id: "web" });
+    expect(queued.queued).toBe(true);
+    let flushed = false;
+    expect(await flushWhenOnline(false, async () => { flushed = true; })).toBe(false);
+    expect(flushed).toBe(false);
+    down = false;
+    expect(await flushWhenOnline(true, () => store.flush())).toBe(true);
+    expect((await store.status()).count).toBe(0);
   });
 });

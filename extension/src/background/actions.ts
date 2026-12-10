@@ -1,7 +1,6 @@
 import { CtxApi } from "../api/client";
 import { formatClock, formatInsert, type InsertDraft } from "../domain/format";
-import { buildPointer } from "../raw/pointer";
-import type { RawStore } from "../raw/client";
+import type { RawStore, SaveInput, SaveResult } from "../raw/client";
 import { assertSeparateStores, POST_CAP } from "../shared/settings";
 import type { Settings } from "../shared/types";
 import { HttpError } from "../shared/errors";
@@ -40,30 +39,24 @@ export function postPrefill(role: string, raw: string): string {
 export async function sendApprovedPost(
   settings: Settings,
   input: { raw: string; approved: string; role: "user" | "assistant"; extId: string; externalId: string },
-  deps: { api: Pick<CtxApi, "ingestSummary">; raw: Pick<RawStore, "save"> },
-): Promise<{ duplicate: boolean }> {
+  deps: { api: Pick<CtxApi, "ingestSummary">; raw: Pick<RawStore, "save" | "makePointer"> },
+): Promise<{ duplicate: boolean; queued: boolean }> {
   if (!settings.credential) throw new Error("missing credential");
+  if (!settings.apiBase) throw new Error("missing-api");
   if (!settings.thread) throw new Error("missing-thread");
   if (!input.approved.trim()) throw new Error("no-turns");
   assertSeparateStores(settings.apiBase, settings.storeUrl);
-  const msgId = `${settings.deviceId}:${input.extId}`;
-  await deps.raw.save({
+  const save: SaveInput = {
     thread: settings.thread,
-    layer_id: settings.layerId,
-    ext_id: input.extId,
-    role: input.role,
+    author: input.role,
     body: input.raw,
-    msg_id: msgId,
-    device_id: settings.deviceId,
-  });
-  const pointer = await buildPointer({
-    storeId: settings.storeId,
-    deviceId: settings.deviceId,
-    thread: settings.thread,
-    layerId: settings.layerId,
-    turns: [{ role: input.role, text: input.raw, extId: input.extId, order: 0, index: 0 }],
-    msgIds: [msgId],
-  });
+    ext_id: input.extId,
+    scope: settings.scope,
+    layer_id: settings.layerId,
+  };
+  const saved: SaveResult = await deps.raw.save(save);
+  if (saved.queued || saved.localId == null) return { duplicate: false, queued: true };
+  const pointer = await deps.raw.makePointer(settings.thread, settings.layerId, saved.localId, saved.localId);
   const result = await deps.api.ingestSummary({
     thread: settings.thread,
     summary: input.approved,
@@ -72,5 +65,5 @@ export async function sendApprovedPost(
     rawBodies: [input.raw],
     lineChars: new TrimmedExtractiveSummarizer().lineChars,
   });
-  return { duplicate: result.duplicate };
+  return { duplicate: result.duplicate, queued: false };
 }

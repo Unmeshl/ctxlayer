@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import { MAX_AGE_MS, MAX_QUEUED, RawQueue } from "../src/raw/queue";
 
 function input(ext: string, body = "raw") {
-  return { thread: "room", layer_id: "web", ext_id: ext, role: "user" as const, body, msg_id: ext, device_id: "dev" };
+  return { thread: "room", layer_id: "web", ext_id: ext, author: "user", body, scope: "personal" as const };
 }
 
 describe("raw queue", () => {

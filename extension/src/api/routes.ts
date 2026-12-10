@@ -16,7 +16,14 @@ export const ROUTES = {
   rooms: "/v1/rooms",
 } as const;
 
-export const RAW_MESSAGES_PATH = "/v1/messages";
+/** ctx-local HTTP (SPEC.md §C). Same bearer as the ctxlayer agent credential. */
+export const RAW = {
+  save: "/v1/save",
+  search: "/v1/search",
+  makePointer: "/v1/make_pointer",
+  expand: "/v1/expand",
+  health: "/v1/health",
+} as const;
 
 /** Unverified. This repo has no OAuth router. */
 export const OAUTH = {

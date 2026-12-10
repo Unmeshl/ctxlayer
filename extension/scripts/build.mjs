@@ -36,6 +36,14 @@ for (const size of [16, 32, 48, 128]) {
   await writeFile(new URL(`icon-${size}.png`, out), png(size));
 }
 
+let commit = "unknown";
+try {
+  commit = execSync("git rev-parse HEAD", { encoding: "utf8" }).trim();
+} catch {
+  commit = "unknown";
+}
+await writeFile(new URL("build.json", out), JSON.stringify({ commit, version: "0.1.0" }, null, 2));
+
 execSync("rm -f dist/ctxlayer-extension.zip && cd dist && zip -qr ctxlayer-extension.zip .", { stdio: "inherit" });
 await mkdir("/opt/cursor/artifacts", { recursive: true });
 await cp("dist/ctxlayer-extension.zip", "/opt/cursor/artifacts/ctxlayer-extension.zip");

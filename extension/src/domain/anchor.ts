@@ -34,6 +34,27 @@ export function fallback(): { mode: "fallback"; top: number; left: number; heigh
   return { mode: "fallback", top: 0, left: 0, height: 40 };
 }
 
+/** Visual position. Anchor mode is fixed at the computed box, 8px above, not below it. */
+export function pillStyle(place: { mode: "anchor" | "fallback"; top: number; left: number }): Record<string, string> {
+  if (place.mode === "fallback") {
+    return { position: "fixed", right: "40px", bottom: "128px", top: "auto", left: "auto" };
+  }
+  return { position: "fixed", top: `${place.top}px`, left: `${place.left}px`, right: "auto", bottom: "auto" };
+}
+
+/** Insert prefers above the pill; post prefers below. Flip when that side has under 320px. */
+export function popoverPlacement(input: {
+  prefer: "above" | "below";
+  top: number;
+  bottom: number;
+  viewportHeight: number;
+}): "above" | "below" {
+  const above = input.top;
+  const below = input.viewportHeight - input.bottom;
+  if (input.prefer === "above") return above < 320 ? "below" : "above";
+  return below < 320 ? "above" : "below";
+}
+
 export function themeFromBackground(color: string): "dark" | "light" {
   const match = color.match(/rgba?\(\s*(\d+)[,\s]+(\d+)[,\s]+(\d+)/i);
   if (!match) return "dark";

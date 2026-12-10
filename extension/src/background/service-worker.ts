@@ -3,7 +3,7 @@ import { OAUTH } from "../api/routes";
 import { loadInsertPreview, postPrefill, sendApprovedPost } from "./actions";
 import { messageExternalId } from "../domain/external-id";
 import { formatClock } from "../domain/format";
-import { RawStore } from "../raw/client";
+import { flushWhenOnline, RawStore } from "../raw/client";
 import { RawQueue } from "../raw/queue";
 import { publicError } from "../shared/errors";
 import {
@@ -235,6 +235,7 @@ async function confirmPost(message: Record<string, unknown>): Promise<Record<str
       { raw, approved: String(message.approved ?? ""), role, extId, externalId },
       { api: api(settings), raw: rawStore(settings) },
     );
+    if (result.queued) return { ok: false, error: "raw-unreachable" };
     const baseId = await messageExternalId({
       site: String(message.site ?? ""),
       path: String(message.path ?? ""),
@@ -345,6 +346,7 @@ async function refreshConnection(): Promise<Settings> {
     online = true;
     await save(settings);
     await setBadge(false, true);
+    await flushWhenOnline(true, () => rawStore(settings).flush());
   } catch {
     online = false;
     await setBadge(false, false);
@@ -399,7 +401,12 @@ function api(settings: Settings): CtxApi {
 }
 
 function rawStore(settings: Settings): RawStore {
-  return new RawStore({ storeUrl: settings.storeUrl, apiBase: settings.apiBase, queue: new RawQueue() });
+  return new RawStore({
+    storeUrl: settings.storeUrl,
+    apiBase: settings.apiBase,
+    token: settings.credential,
+    queue: new RawQueue(),
+  });
 }
 
 async function load(): Promise<Settings> {

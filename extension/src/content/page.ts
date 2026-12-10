@@ -1,7 +1,7 @@
 import css from "../ui/ui.css";
 import { checkIcon, layersIcon, upIcon } from "../ui/icons";
 import { findComposer, findComposerBox, insertAtCaret, readMessages, undoInsert, type ChatMessage } from "../adapters/read";
-import { placeComposerPill, themeFromBackground, type Box } from "../domain/anchor";
+import { pillStyle, placeComposerPill, popoverPlacement, themeFromBackground, type Box } from "../domain/anchor";
 import { shouldAutoPreview } from "../domain/external-id";
 import type { InsertDraft } from "../domain/format";
 import { POST_CAP } from "../shared/settings";
@@ -16,6 +16,7 @@ interface PageStatus {
 }
 
 const seenAuto = new Set<string>();
+let activeRoom = "";
 
 export function startPage(site: SiteId, base: SiteSelectors): void {
   const flag = `__ctxlayer_${site}`;
@@ -53,6 +54,7 @@ export function startPage(site: SiteId, base: SiteSelectors): void {
 
   void chrome.runtime.sendMessage({ type: "page-status", site }).then((next: PageStatus) => {
     status = next ?? status;
+    activeRoom = status.room || "";
     if (next?.selectors) selectors = next.selectors;
     if (!status.enabled) return;
     const draw = () => mount(site, selectors, status, hosts);
@@ -111,7 +113,9 @@ function mountComposer(selectors: SiteSelectors, hosts: Map<string, HTMLElement>
   if (host.previousElementSibling !== box) box.insertAdjacentElement("afterend", host);
   const rect = box.getBoundingClientRect();
   const place = placeComposerPill(toBox(rect), (pill) => cornersHitSite(pill, host!));
+  const style = pillStyle(place);
   host.className = place.mode === "fallback" ? "layer fallback" : "layer";
+  for (const [key, value] of Object.entries(style)) host.style.setProperty(key, value);
   if (place.mode === "fallback") document.body.append(host);
   themeHost(host, box);
 }
@@ -137,7 +141,7 @@ function mountPost(site: SiteId, status: PageStatus, message: ChatMessage, hosts
 
 async function openInsert(root: ShadowRoot, selectors: SiteSelectors): Promise<void> {
   const pop = popover(root, "Room context");
-  pop.body.append(skeleton(), hintSpin("Getting the latest…"));
+  pop.body.append(skeleton(), hintSpin(`Getting the latest from ${activeRoom || "the room"}…`));
   const cancel = smallButton("Cancel");
   const insert = smallButton("Insert", true);
   insert.disabled = true;
@@ -259,7 +263,7 @@ async function openPost(root: ShadowRoot, site: SiteId, status: PageStatus, mess
     pop.footer.append(smallButton("Close", false, () => pop.close()), smallButton("Sign in", true, () => void chrome.runtime.sendMessage({ type: "sign-in" })));
     return;
   }
-  const pop = popover(root, `Post to ${result.room || status.room}`);
+  const pop = popover(root, `Post to ${result.room || status.room}`, "below");
   const who = document.createElement("div");
   who.className = "hint";
   who.append("Posting as ", bold(result.agent || status.agent || "—"), " to ", bold(result.room || status.room || "—"), " · marked “via extension”");
@@ -407,10 +411,17 @@ function button(root: ShadowRoot, className: string, kids: (Node | string)[], la
   return node;
 }
 
-function popover(root: ShadowRoot, title: string): { body: HTMLElement; footer: HTMLElement; title: HTMLElement; close: () => void } {
+function popover(root: ShadowRoot, title: string, prefer: "above" | "below" = "above"): { body: HTMLElement; footer: HTMLElement; title: HTMLElement; close: () => void } {
   root.querySelector(".pop")?.remove();
   const pop = document.createElement("div");
-  pop.className = "pop";
+  const host = root.host instanceof HTMLElement ? root.host.getBoundingClientRect() : { top: 0, bottom: 0 };
+  const side = popoverPlacement({
+    prefer,
+    top: host.top,
+    bottom: host.bottom,
+    viewportHeight: window.innerHeight || 800,
+  });
+  pop.className = `pop ${side}`;
   pop.setAttribute("role", "dialog");
   pop.setAttribute("aria-labelledby", "ctx-pop-title");
   const hd = document.createElement("div");
@@ -445,16 +456,7 @@ function previewBox(draft: InsertDraft): HTMLElement {
   box.className = "pv";
   box.tabIndex = 0;
   box.setAttribute("aria-label", "Preview of text to insert");
-  const summary = document.createElement("span");
-  summary.className = "h";
-  summary.textContent = `Room summary · updated ${draft.timeLabel}`;
-  box.append(summary, document.createTextNode(draft.summary || ""));
-  const newest = document.createElement("span");
-  newest.className = "h";
-  newest.textContent = "Newest messages";
-  box.append(newest);
-  const lines = draft.messages.map((m) => `[${m.author}${m.when ? ` ${m.when}` : ""}] ${m.body}`).join("\n");
-  box.append(document.createTextNode(lines));
+  box.textContent = draft.text;
   return box;
 }
 

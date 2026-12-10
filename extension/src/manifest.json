@@ -4,13 +4,11 @@
   "version": "0.1.0",
   "description": "Join a ctxlayer room from Claude, ChatGPT, and Grok. You see the text before it is inserted or posted.",
   "permissions": ["storage", "alarms", "scripting", "activeTab", "identity", "contextMenus", "clipboardWrite"],
-  "host_permissions": ["http://127.0.0.1/*", "http://localhost/*"],
+  "host_permissions": ["http://127.0.0.1:8793/*"],
   "optional_host_permissions": [
     "https://claude.ai/*",
     "https://chatgpt.com/*",
-    "https://grok.com/*",
-    "https://*/*",
-    "http://*/*"
+    "https://grok.com/*"
   ],
   "background": {
     "service_worker": "background.js",

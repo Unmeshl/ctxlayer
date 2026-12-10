@@ -1,26 +1,26 @@
-import type { RawPointer, Turn } from "../shared/types";
+import type { RawPointer } from "../shared/types";
 import { hashBodies } from "./hash";
 
+/** Local stand-in for ctx-local make_pointer. The live path asks the store. */
 export async function buildPointer(input: {
   storeId: string;
   deviceId: string;
   thread: string;
   layerId: string;
-  turns: Turn[];
-  msgIds: string[];
+  scope: RawPointer["scope"];
+  bodies: string[];
+  msgIdFrom: number;
+  msgIdTo: number;
 }): Promise<RawPointer> {
-  if (input.turns.length === 0 || input.msgIds.length !== input.turns.length) {
-    throw new Error("no-turns");
-  }
   return {
     v: 1,
     store_id: input.storeId,
     device_id: input.deviceId,
     thread: input.thread,
-    msg_id_from: input.msgIds[0],
-    msg_id_to: input.msgIds[input.msgIds.length - 1],
-    sha256: await hashBodies(input.turns.map((t) => t.text)),
-    scope: input.thread,
+    msg_id_from: input.msgIdFrom,
+    msg_id_to: input.msgIdTo,
+    sha256: await hashBodies(input.bodies),
+    scope: input.scope,
     layer_id: input.layerId,
   };
 }

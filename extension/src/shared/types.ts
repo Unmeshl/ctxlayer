@@ -24,6 +24,8 @@ export interface Settings {
   deviceId: string;
   storeId: string;
   layerId: string;
+  /** ctx-local scope. Not a spec control; personal until the spec adds one. */
+  scope: "org" | "team" | "personal";
   /** Characters inserted at once. Default 2,000. */
   cap: 1000 | 2000 | 4000;
   /** Save a handoff after each answer. Opt-in, default off. */
@@ -39,10 +41,10 @@ export interface RawPointer {
   store_id: string;
   device_id: string;
   thread: string;
-  msg_id_from: string;
-  msg_id_to: string;
+  msg_id_from: number;
+  msg_id_to: number;
   sha256: string;
-  scope: string;
+  scope: "org" | "team" | "personal";
   layer_id: string;
 }
 

@@ -1,16 +1,16 @@
 export const MAX_QUEUED = 1000;
 export const MAX_AGE_MS = 24 * 60 * 60 * 1000;
 
+/** A ctx-local POST /v1/save body, held until the store accepts it. The bearer token is not stored. */
 export interface QueuedRaw {
   key: string;
   seq: number;
   thread: string;
   layer_id: string;
   ext_id: string;
-  role: "user" | "assistant";
+  author: string;
   body: string;
-  msg_id: string;
-  device_id: string;
+  scope: "org" | "team" | "personal";
   enqueued_at: number;
 }
 
@@ -18,10 +18,9 @@ export interface EnqueueInput {
   thread: string;
   layer_id: string;
   ext_id: string;
-  role: "user" | "assistant";
+  author: string;
   body: string;
-  msg_id: string;
-  device_id: string;
+  scope: "org" | "team" | "personal";
 }
 
 export interface EnqueueResult {
@@ -113,10 +112,9 @@ export class RawQueue {
       thread: input.thread,
       layer_id: input.layer_id,
       ext_id: input.ext_id,
-      role: input.role,
+      author: input.author,
       body: input.body,
-      msg_id: input.msg_id,
-      device_id: input.device_id,
+      scope: input.scope,
       enqueued_at: this.now(),
     };
     await this.writeRow(row);

@@ -18,7 +18,7 @@ export function rawTail(): string {
   return TAIL;
 }
 
-export async function startMock(): Promise<{
+export async function startMock(apiPort = 0): Promise<{
   api: string;
   raw: string;
   chatUrl: string;
@@ -30,12 +30,12 @@ export async function startMock(): Promise<{
   const rawHits: Hit[] = [];
   const apiServer = createServer((req, res) => void onApi(req, res, apiHits));
   const rawServer = createServer((req, res) => void onRaw(req, res, rawHits));
-  const apiPort = await listen(apiServer);
+  const boundApi = await listen(apiServer, apiPort);
   const rawPort = await listen(rawServer);
   return {
-    api: `http://127.0.0.1:${apiPort}`,
+    api: `http://127.0.0.1:${boundApi}`,
     raw: `http://127.0.0.1:${rawPort}`,
-    chatUrl: `http://127.0.0.1:${apiPort}/chat`,
+    chatUrl: `http://127.0.0.1:${boundApi}/chat`,
     apiHits,
     rawHits,
     close: () => Promise.all([close(apiServer), close(rawServer)]).then(() => undefined),
@@ -118,9 +118,9 @@ function readBody(req: IncomingMessage): Promise<string> {
   });
 }
 
-function listen(server: ReturnType<typeof createServer>): Promise<number> {
+function listen(server: ReturnType<typeof createServer>, port = 0): Promise<number> {
   return new Promise((resolve) => {
-    server.listen(0, "127.0.0.1", () => {
+    server.listen(port, "127.0.0.1", () => {
       const address = server.address();
       resolve(typeof address === "object" && address ? address.port : 0);
     });

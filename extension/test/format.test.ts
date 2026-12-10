@@ -4,7 +4,7 @@ import { messageExternalId, shouldAutoPreview } from "../src/domain/external-id"
 import { hashBodies } from "../src/raw/hash";
 import { createHash } from "node:crypto";
 import { DEFAULT_SETTINGS } from "../src/shared/settings";
-import { placeComposerPill } from "../src/domain/anchor";
+import { pillStyle, placeComposerPill, popoverPlacement } from "../src/domain/anchor";
 
 describe("room context text", () => {
   it("keeps the summary and the newest messages inside the cap", () => {
@@ -77,5 +77,9 @@ describe("composer pill placement", () => {
     const blocked = placeComposerPill(box, () => true);
     expect(blocked.mode).toBe("fallback");
     expect(placeComposerPill(null, () => false).mode).toBe("fallback");
+    expect(pillStyle(clear)).toMatchObject({ position: "fixed", top: "164px", left: "40px" });
+    expect(popoverPlacement({ prefer: "above", top: 400, bottom: 440, viewportHeight: 800 })).toBe("above");
+    expect(popoverPlacement({ prefer: "above", top: 100, bottom: 140, viewportHeight: 800 })).toBe("below");
+    expect(popoverPlacement({ prefer: "below", top: 700, bottom: 760, viewportHeight: 800 })).toBe("above");
   });
 });
