@@ -78,11 +78,16 @@ describe("ctxlayer client", () => {
         layer_id: "web",
       }),
     };
-    const settings: Settings = { ...DEFAULT_SETTINGS, credential: TOKEN, apiBase: "http://127.0.0.1:9", storeUrl: "http://127.0.0.1:8793", thread: "room-1", deviceId: "dev" };
+    const settings: Settings = { ...DEFAULT_SETTINGS, credential: TOKEN, serverUrl: "http://127.0.0.1:9", thread: "room-1", deviceId: "dev", layerId: "user:ada", scope: "personal" };
     await sendApprovedPost(settings, { raw, approved, role: "assistant", extId: "e1", externalId: "ext-1" }, { api, raw: rawStore as unknown as Pick<RawStore, "save" | "makePointer"> });
     expect(saved).toEqual([raw]);
     expect(ingest).not.toContain(tail);
-    expect(ingest).toContain("pointer");
+    const payload = JSON.parse(ingest) as Record<string, unknown>;
+    expect(Object.keys(payload).sort()).toEqual(["body", "device_id", "external_id", "store_id", "target_layer_id", "target_scope", "thread"]);
+    expect(payload).not.toHaveProperty("pointer");
+    expect(payload).not.toHaveProperty("marker");
+    expect(String(payload.body)).toContain("via extension");
+    expect(String(payload.body)).toContain(approved);
     expect(ingest).not.toContain(TOKEN);
 
     const commit = vi.fn();
@@ -105,18 +110,17 @@ describe("ctxlayer client", () => {
       expect(String(url)).toMatch(/\/v1\/save$/);
       expect(new Headers(init?.headers).get("authorization")).toBe(`Bearer ${TOKEN}`);
       const body = JSON.parse(String(init?.body));
-      expect(body).toMatchObject({ thread: "t", author: "user", body: "hello", ext_id: "e", scope: "personal", layer_id: "web" });
+      expect(body).toMatchObject({ thread: "t", author: "user", body: "hello", ext_id: "e", scope: "personal", layer_id: "user:ada" });
       expect(body).not.toHaveProperty("msg_id");
       return jsonResponse({ local_id: 3, created: true });
     });
     const store = new RawStore({
-      storeUrl: "http://127.0.0.1:8793",
-      apiBase: "http://127.0.0.1:9",
+      base: "http://127.0.0.1:8793",
       token: TOKEN,
       fetchImpl: fetchMock as typeof fetch,
       queue: new RawQueue(indexedDB, Date.now, "flush-save"),
     });
-    const queued = await store.save({ thread: "t", author: "user", body: "hello", ext_id: "e", scope: "personal", layer_id: "web" });
+    const queued = await store.save({ thread: "t", author: "user", body: "hello", ext_id: "e", scope: "personal", layer_id: "user:ada" });
     expect(queued.queued).toBe(true);
     let flushed = false;
     expect(await flushWhenOnline(false, async () => { flushed = true; })).toBe(false);

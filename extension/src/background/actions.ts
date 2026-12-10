@@ -42,7 +42,7 @@ export async function sendApprovedPost(
   deps: { api: Pick<CtxApi, "ingestSummary">; raw: Pick<RawStore, "save" | "makePointer"> },
 ): Promise<{ duplicate: boolean; queued: boolean }> {
   if (!settings.credential) throw new Error("missing credential");
-  if (!settings.apiBase) throw new Error("missing-api");
+  if (!settings.serverUrl) throw new Error("missing-api");
   if (!settings.thread) throw new Error("missing-thread");
   if (!input.approved.trim()) throw new Error("no-turns");
   const save: SaveInput = {
@@ -55,7 +55,7 @@ export async function sendApprovedPost(
   };
   const saved: SaveResult = await deps.raw.save(save);
   if (saved.queued || saved.localId == null) return { duplicate: false, queued: true };
-  const pointer = await deps.raw.makePointer(settings.thread, settings.layerId, saved.localId, saved.localId);
+  const pointer = await deps.raw.makePointer(settings.thread, saved.layerId || settings.layerId, saved.localId, saved.localId);
   const result = await deps.api.ingestSummary({
     thread: settings.thread,
     summary: input.approved,

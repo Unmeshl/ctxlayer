@@ -13,7 +13,7 @@ export function formatRoomContext(slice: ContextSlice): string {
 }
 
 export async function pullRoom(settings: Settings, api: CtxApi): Promise<{ count: number; text: string; lastId: number; version: number } | null> {
-  if (!settings.credential || !settings.apiBase || !settings.thread) return null;
+  if (!settings.credential || !settings.serverUrl || !settings.thread) return null;
   const gate = await api.hasNew(settings.thread);
   if (!gate.count) return null;
   const slice = await api.context(settings.thread, true);

@@ -14,18 +14,21 @@ export interface Turn {
   index: number;
 }
 
+export type LayerScope = "" | "org" | "team" | "personal";
+
 export interface Settings {
   credential: string;
-  apiBase: string;
+  /** The Connection card's server. Raw saves and room calls both use it. */
+  serverUrl: string;
   /** Room. The UI says "room"; the API field is the thread id. */
   thread: string;
-  storeUrl: string;
   sites: Record<SiteId, boolean>;
   deviceId: string;
   storeId: string;
+  /** Empty until has-new reports one. An empty value is omitted on save. */
   layerId: string;
-  /** ctx-local scope. Not a spec control; personal until the spec adds one. */
-  scope: "org" | "team" | "personal";
+  /** Empty until has-new reports one. */
+  scope: LayerScope;
   /** Characters inserted at once. Default 2,000. */
   cap: 1000 | 2000 | 4000;
   /** Save a handoff after each answer. Opt-in, default off. */

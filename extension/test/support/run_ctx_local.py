@@ -1,111 +1,141 @@
-"""Start the real ctx-local http_server.py with a tiny in-memory store.
+"""Start the real ctx-local http_server with tests/mockctx.py as the upstream.
 
-The handoff ships the HTTP server without the SQLite package. This runner loads that
-file unchanged and answers save / make_pointer / search / expand / health so the
-extension client can be tested against the real routes and bearer check.
+Credential mode (--auth-url), not --dev-tokens. Prints one JSON line:
+{"base","token","control"} and serves until the process is killed.
+Control POST {"action":"report-layer","on":true|false} adds layer_id and scope
+to upstream has-new only when asked. {"action":"force","path":"/has-new","status":403}
+and {"action":"clear-force"} drive 403. {"action":"stop-upstream"} closes mockctx.
+GET /seen returns the upstream bodies (no credentials).
 """
-import hashlib
+import importlib
 import importlib.util
 import json
-import struct
 import sys
+import tempfile
+import threading
 import types
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 
-def hash_bodies(bodies):
-    digest = hashlib.sha256()
-    for body in bodies:
-        utf8 = body.encode("utf-8")
-        digest.update(struct.pack(">Q", len(utf8)))
-        digest.update(utf8)
-    return digest.hexdigest()
-
-
-def install_stub(ref: Path):
+def load_package(ref: Path):
     pkg = types.ModuleType("ctx_local")
     pkg.__path__ = [str(ref)]
+    pkg.__package__ = "ctx_local"
     sys.modules["ctx_local"] = pkg
-    store_mod = types.ModuleType("ctx_local.store")
+    embed = types.ModuleType("ctx_local.embed")
 
-    class CtxError(Exception):
-        def __init__(self, code, message, details=None):
-            self.code = code
-            self.message = message
-            self.details = details or {}
+    class Embedder:
+        name = "test"
+        dim = 8
 
-        def to_dict(self):
-            return {"error": {"code": self.code, "message": self.message, "details": self.details}}
+        def embed(self, texts):
+            return [[0.1] * 8 for _ in texts]
 
-    class Principal:
-        def __init__(self, scope, layer_id, admin=False, bot=""):
-            self.scope = scope
-            self.layer_id = layer_id
-            self.admin = admin
-            self.bot = bot
+    embed.default_embedder = lambda: Embedder()
+    sys.modules["ctx_local.embed"] = embed
 
-    class Store:
-        def __init__(self):
-            self.rows = []
-            self.store_id = "11111111-1111-4111-8111-111111111111"
-            self.device_id = "extension-test"
+    def load(name):
+        path = ref / (name.split(".")[-1] + ".py")
+        spec = importlib.util.spec_from_file_location(name, path)
+        mod = importlib.util.module_from_spec(spec)
+        mod.__package__ = "ctx_local"
+        sys.modules[name] = mod
+        spec.loader.exec_module(mod)
+        return mod
 
-        def save(self, thread, author, body, ext_id, scope, layer_id, principal=None):
-            for row in self.rows:
-                if row["thread"] == thread and row["layer_id"] == layer_id and row["ext_id"] == ext_id:
-                    if row["body"] != body:
-                        raise CtxError("ext_id_conflict", "ext_id already stored with a different body")
-                    return {"local_id": row["local_id"], "created": False, "thread": thread, "layer_id": layer_id, "scope": scope}
-            local_id = len(self.rows) + 1
-            self.rows.append({"local_id": local_id, "thread": thread, "author": author, "body": body, "ext_id": ext_id, "scope": scope, "layer_id": layer_id})
-            return {"local_id": local_id, "created": True, "thread": thread, "layer_id": layer_id, "scope": scope}
-
-        def make_pointer(self, thread, layer_id, msg_id_from, msg_id_to, principal=None):
-            picked = [r for r in self.rows if r["thread"] == thread and r["layer_id"] == layer_id and msg_id_from <= r["local_id"] <= msg_id_to]
-            picked.sort(key=lambda r: r["local_id"])
-            if not picked or picked[0]["local_id"] != msg_id_from or picked[-1]["local_id"] != msg_id_to:
-                raise CtxError("not_found", "range missing")
-            return {
-                "v": 1,
-                "store_id": self.store_id,
-                "device_id": self.device_id,
-                "thread": thread,
-                "msg_id_from": msg_id_from,
-                "msg_id_to": msg_id_to,
-                "sha256": hash_bodies([r["body"] for r in picked]),
-                "scope": picked[0]["scope"],
-                "layer_id": layer_id,
-            }
-
-        def search(self, query, thread=None, scope=None, k=5, principal=None):
-            if thread == "forbidden":
-                raise CtxError("layer_read_denied", "this token cannot read the room")
-            return {"hits": []}
-
-        def expand(self, pointer, principal=None):
-            return {"pointer": pointer, "verified": True, "count": 0, "messages": []}
-
-    store_mod.CtxError = CtxError
-    store_mod.Principal = Principal
-    store_mod.SCOPES = ("org", "team", "personal")
-    store_mod.Store = Store
-    sys.modules["ctx_local.store"] = store_mod
-    spec = importlib.util.spec_from_file_location("ctx_local.http_server", ref / "http_server.py")
-    module = importlib.util.module_from_spec(spec)
-    sys.modules["ctx_local.http_server"] = module
-    spec.loader.exec_module(module)
-    return module, Store()
+    store = load("ctx_local.store")
+    load("ctx_local.auth")
+    load("ctx_local.proxy")
+    http = load("ctx_local.http_server")
+    pkg.Store = store.Store
+    sys.path.insert(0, str(ref))
+    mockctx = importlib.import_module("tests.mockctx")
+    return store, http, mockctx, Embedder
 
 
 def main():
     ref = Path(sys.argv[1])
-    tokens = Path(sys.argv[2])
-    module, store = install_stub(ref)
-    token = module.mint_token(str(tokens), "extension", "personal", "web", False)
-    server = module.make_server(store, str(tokens), "127.0.0.1", 0, dev_tokens=True)
-    sys.stdout.write("PORT %d\nTOKEN %s\n" % (server.server_address[1], token))
+    store_mod, http, mockctx, Embedder = load_package(ref)
+    mock = mockctx.MockCtx()
+    mock.tokens["forge"] = "cred-forge-0123456789abcdef"
+    mock.tokens["ghost"] = "cred-ghost-0123456789abcdef"
+    mock.report_layer = False
+    handler = mock.srv.RequestHandlerClass
+    original_send = handler._send
+
+    def send(self, code, obj, extra=None):
+        if getattr(mock, "report_layer", False) and getattr(self, "path", "") == "/has-new" and code == 200 and isinstance(obj, dict):
+            obj = dict(obj)
+            obj.setdefault("layer_id", "user:forge")
+            obj.setdefault("scope", "personal")
+        return original_send(self, code, obj, extra)
+
+    handler._send = send
+
+    tmp = tempfile.mkdtemp()
+    db = str(Path(tmp) / "team.sqlite")
+    reg_path = Path(tmp) / "agent-layers.json"
+    reg_path.write_text(json.dumps(mockctx.REGISTRY))
+    store = store_mod.Store(db, device_id="studio-test", embedder=Embedder())
+    from ctx_local.auth import AgentCredentialAuth, LayerRegistry
+
+    registry = LayerRegistry(str(reg_path), store)
+    if registry.error:
+        raise SystemExit(registry.error)
+    auth = AgentCredentialAuth(mock.url, registry, ttl=60)
+    srv = http.make_server(store, None, "127.0.0.1", 0, auth=auth)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+    class Control(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *args):
+            pass
+
+        def _json(self, code, obj):
+            data = json.dumps(obj).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def do_GET(self):
+            if self.path != "/seen":
+                return self._json(404, {})
+            bodies = [{"path": path, "agent": agent, "body": body} for path, agent, body in mock.bodies]
+            self._json(200, {"bodies": bodies})
+
+        def do_POST(self):
+            n = int(self.headers.get("Content-Length") or 0)
+            try:
+                action = json.loads(self.rfile.read(n) or b"{}")
+            except ValueError:
+                return self._json(400, {})
+            kind = action.get("action")
+            if kind == "report-layer":
+                mock.report_layer = bool(action.get("on"))
+            elif kind == "force":
+                mock.force[action.get("path")] = int(action.get("status"))
+            elif kind == "clear-force":
+                mock.force.clear()
+            elif kind == "stop-upstream":
+                mock.stop()
+            else:
+                return self._json(400, {})
+            self._json(200, {"ok": True})
+
+    control = ThreadingHTTPServer(("127.0.0.1", 0), Control)
+    threading.Thread(target=control.serve_forever, daemon=True).start()
+    sys.stdout.write(json.dumps({
+        "base": "http://127.0.0.1:%d" % srv.server_address[1],
+        "token": mock.tokens["forge"],
+        "ghost": mock.tokens["ghost"],
+        "control": "http://127.0.0.1:%d" % control.server_address[1],
+    }) + "\n")
     sys.stdout.flush()
-    server.serve_forever()
+    srv.serve_forever()
 
 
 if __name__ == "__main__":

@@ -133,7 +133,7 @@ async function getPopup(url: string): Promise<Record<string, unknown>> {
   const reachable = online;
   let kind = "default";
   if (!settings.credential) kind = "signedout";
-  else if (!settings.apiBase || !reachable) kind = "unreachable";
+  else if (!settings.serverUrl || !reachable) kind = "unreachable";
   else if (!site) kind = "unsupported";
   else if (!settings.sites[site]) kind = "siteoff";
   else if (!settings.thread) kind = "empty";
@@ -174,7 +174,7 @@ async function getOptions(): Promise<Record<string, unknown>> {
   return {
     signedIn,
     connected: Boolean(settings.credential),
-    serverUrl: settings.storeUrl || settings.apiBase,
+    serverUrl: settings.serverUrl,
     tokenLast4: settings.credential ? settings.credential.slice(-4) : "",
     checkedAt: settings.checkedAt,
     agent: settings.agent,
@@ -243,18 +243,8 @@ async function confirmPost(message: Record<string, unknown>): Promise<Record<str
       { raw, approved: String(message.approved ?? ""), role, extId, externalId },
       { api: api(settings), raw: rawStore(settings) },
     );
-    if (result.queued) return { ok: false, error: "raw-unreachable" };
-    const baseId = await messageExternalId({
-      site: String(message.site ?? ""),
-      path: String(message.path ?? ""),
-      index: Number(message.index ?? 0),
-      text: raw,
-      generation: 0,
-    });
-    const posted = await readPosted();
-    posted[baseId] = { at: Date.now(), externalId, generation: Number(message.generation ?? 0) };
-    await chrome.storage.local.set({ [POSTED_KEY]: prunePosted(posted, Date.now()) });
-    return { ok: true, duplicate: result.duplicate };
+    await rememberPost(message, raw, externalId);
+    return { ok: true, duplicate: result.duplicate, queued: result.queued };
   } catch (error) {
     return { ok: false, error: publicError(error) };
   }
@@ -275,13 +265,13 @@ async function pageStatus(site: SiteId): Promise<Record<string, unknown>> {
 
 async function signIn(): Promise<{ ok: boolean }> {
   const settings = await load();
-  if (!settings.apiBase) return { ok: false };
+  if (!settings.serverUrl) return { ok: false };
   try {
     const redirect = chrome.identity.getRedirectURL();
     const verifier = base64url(crypto.getRandomValues(new Uint8Array(32)));
     const challenge = base64url(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier))));
     const state = base64url(crypto.getRandomValues(new Uint8Array(16)));
-    const url = new URL(settings.apiBase + OAUTH.authorizePath);
+    const url = new URL(settings.serverUrl + OAUTH.authorizePath);
     url.searchParams.set("response_type", "code");
     url.searchParams.set("client_id", OAUTH.clientId);
     url.searchParams.set("redirect_uri", redirect);
@@ -292,7 +282,7 @@ async function signIn(): Promise<{ ok: boolean }> {
     if (!returned) return { ok: false };
     const params = new URL(returned).searchParams;
     if (params.get("state") !== state || !params.get("code")) return { ok: false };
-    const tokenRes = await fetch(settings.apiBase + OAUTH.tokenPath, {
+    const tokenRes = await fetch(settings.serverUrl + OAUTH.tokenPath, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
@@ -337,14 +327,16 @@ async function setSite(site: SiteId | null, on: boolean): Promise<{ ok: boolean 
 }
 
 async function saveConnection(url: string, token: string, room: string): Promise<Record<string, unknown>> {
-  const result = await probeServer({ url, token, room });
-  if (result.state !== "connected") return result;
   const settings = await load();
-  const base = url.replace(/\/+$/, "");
-  settings.apiBase = base;
-  settings.storeUrl = base;
-  settings.credential = token;
-  if (result.agent) settings.agent = result.agent;
+  const credential = token || settings.credential;
+  if (!credential) return { state: "rejected" };
+  const result = await probeServer({ url, token: credential, room });
+  if (result.state !== "connected") return result;
+  settings.serverUrl = url.replace(/\/+$/, "");
+  if (token) settings.credential = token;
+  settings.agent = result.agent;
+  settings.layerId = result.layerId;
+  settings.scope = result.scope;
   settings.checkedAt = result.checkedAt;
   settings.lastConnectedAt = result.checkedAt;
   if (room) settings.thread = room;
@@ -352,7 +344,13 @@ async function saveConnection(url: string, token: string, room: string): Promise
   online = true;
   await setBadge(false, true);
   await flushWhenOnline(true, () => rawStore(settings).flush());
-  return result;
+  return {
+    state: result.state,
+    agent: result.agent,
+    checkedAt: result.checkedAt,
+    layerId: result.layerId,
+    scope: result.scope,
+  };
 }
 
 async function refreshConnection(): Promise<Settings> {
@@ -363,13 +361,15 @@ async function refreshConnection(): Promise<Settings> {
     return settings;
   }
   const probe = await probeServer({
-    url: settings.storeUrl || settings.apiBase,
+    url: settings.serverUrl,
     token: settings.credential,
     room: settings.thread,
   });
   if (probe.state === "connected") {
     online = true;
-    if (probe.agent) settings.agent = probe.agent;
+    settings.agent = probe.agent;
+    settings.layerId = probe.layerId;
+    settings.scope = probe.scope;
     settings.checkedAt = probe.checkedAt;
     settings.lastConnectedAt = probe.checkedAt;
     await save(settings);
@@ -425,16 +425,28 @@ async function composerMissing(): Promise<boolean> {
 }
 
 function api(settings: Settings): CtxApi {
-  return new CtxApi({ base: settings.apiBase, token: settings.credential });
+  return new CtxApi({ base: settings.serverUrl, token: settings.credential });
 }
 
 function rawStore(settings: Settings): RawStore {
   return new RawStore({
-    storeUrl: settings.storeUrl,
-    apiBase: settings.apiBase,
+    base: settings.serverUrl,
     token: settings.credential,
     queue: new RawQueue(),
   });
+}
+
+async function rememberPost(message: Record<string, unknown>, raw: string, externalId: string): Promise<void> {
+  const baseId = await messageExternalId({
+    site: String(message.site ?? ""),
+    path: String(message.path ?? ""),
+    index: Number(message.index ?? 0),
+    text: raw,
+    generation: 0,
+  });
+  const posted = await readPosted();
+  posted[baseId] = { at: Date.now(), externalId, generation: Number(message.generation ?? 0) };
+  await chrome.storage.local.set({ [POSTED_KEY]: prunePosted(posted, Date.now()) });
 }
 
 async function load(): Promise<Settings> {

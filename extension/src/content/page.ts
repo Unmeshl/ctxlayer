@@ -245,7 +245,7 @@ async function openPost(root: ShadowRoot, site: SiteId, status: PageStatus, mess
     already?: { at: number } | null;
   };
   if (result.already && generation === 0) {
-    const pop = popover(root, "Already posted");
+    const pop = popover(root, "Already posted", "below");
     const when = new Date(result.already.at).toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" });
     pop.body.append(banner("", "", `You posted this at ${when}`, `Posting again adds a second message to ${result.room}.`));
     pop.footer.append(
@@ -258,7 +258,7 @@ async function openPost(root: ShadowRoot, site: SiteId, status: PageStatus, mess
     return;
   }
   if (result.state === "signedout") {
-    const pop = popover(root, "Post to room");
+    const pop = popover(root, "Post to room", "below");
     pop.body.append(banner("err", "alert", "You’re signed out", "Sign in to post. Nothing was sent."));
     pop.footer.append(smallButton("Close", false, () => pop.close()), smallButton("Sign in", true, () => void chrome.runtime.sendMessage({ type: "sign-in" })));
     return;
@@ -325,7 +325,7 @@ async function openPost(root: ShadowRoot, site: SiteId, status: PageStatus, mess
       generation,
     })) as { ok?: boolean; error?: string };
     if (!sent?.ok) {
-      const again = popover(root, `Post to ${result.room || status.room}`);
+      const again = popover(root, `Post to ${result.room || status.room}`, "below");
       again.body.append(banner("err", "alert", "Couldn’t post", "Can’t reach ctxlayer. Nothing was sent. Your text is kept."));
       const kept = document.createElement("textarea");
       kept.className = "ta";

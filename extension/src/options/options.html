@@ -35,7 +35,6 @@
           </button>
         </div>
         <p class="help">From your ctxlayer agent settings. Sent only to the server above.</p>
-        <p class="field-error" id="token-error" hidden></p>
       </div>
       <div class="line" id="token-saved" hidden>
         <div class="t"><span id="token-saved-text"></span></div>
@@ -44,9 +43,10 @@
           <button type="button" class="btn small danger" id="token-remove">Remove</button>
         </span>
       </div>
+      <p class="field-error" id="token-error" hidden></p>
       <button type="button" class="btn primary block" id="save-test" disabled>Save and test</button>
       <div id="conn-result" role="status" aria-live="polite"></div>
-      <div class="banner err" id="conn-blocked" hidden>Chrome blocked access to this server. Allow it to connect. <button type="button" class="btn small" id="conn-allow">Allow</button></div>
+      <div class="banner err" id="conn-blocked" role="status" hidden>Chrome blocked access to this server. Allow it to connect. <button type="button" class="btn small" id="conn-allow">Allow</button></div>
     </section>
 
     <section aria-labelledby="h-acct" id="account">

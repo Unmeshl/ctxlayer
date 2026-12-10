@@ -1,5 +1,6 @@
 import { RAW } from "../api/routes";
-import type { RawPointer } from "../shared/types";
+import { layerFromServer } from "../domain/connection";
+import type { LayerScope, RawPointer } from "../shared/types";
 import { RawQueue, type QueuedRaw } from "./queue";
 
 export type Scope = "org" | "team" | "personal";
@@ -9,7 +10,7 @@ export interface SaveInput {
   author: string;
   body: string;
   ext_id: string;
-  scope: Scope;
+  scope: LayerScope;
   layer_id: string;
 }
 
@@ -18,16 +19,30 @@ export interface SaveResult {
   created: boolean;
   queued: boolean;
   duplicate: boolean;
+  layerId: string;
+  scope: LayerScope;
 }
 
 export interface RawStoreOptions {
-  storeUrl: string;
-  /** ctxlayer server origin. Raw is refused if this is the same origin. */
-  apiBase: string;
-  /** ctxlayer agent credential. Sent only to the raw store, never logged. */
+  /** Connection card server. Same origin as room calls. */
+  base: string;
+  /** ctxlayer agent credential. Sent as a bearer token, never logged. */
   token: string;
   fetchImpl?: typeof fetch;
   queue?: RawQueue;
+}
+
+/** Leave layer_id and scope out when the server did not report them. */
+export function rawSaveBody(input: SaveInput | QueuedRaw): Record<string, unknown> {
+  const body: Record<string, unknown> = {
+    thread: input.thread,
+    author: input.author,
+    body: input.body,
+    ext_id: input.ext_id,
+  };
+  if (input.scope) body.scope = input.scope;
+  if (input.layer_id) body.layer_id = input.layer_id;
+  return body;
 }
 
 /**
@@ -49,11 +64,25 @@ export class RawStore {
   async save(input: SaveInput): Promise<SaveResult> {
     try {
       const saved = await this.postSave(input);
-      return { localId: saved.local_id, created: saved.created, queued: false, duplicate: !saved.created };
+      return {
+        localId: saved.local_id,
+        created: saved.created,
+        queued: false,
+        duplicate: !saved.created,
+        layerId: saved.layer_id,
+        scope: saved.scope,
+      };
     } catch {
       const queued = await this.queue.enqueue(input);
       if (!queued.accepted) throw new Error("raw-queue-blocked");
-      return { localId: null, created: false, queued: !queued.duplicate, duplicate: queued.duplicate };
+      return {
+        localId: null,
+        created: false,
+        queued: !queued.duplicate,
+        duplicate: queued.duplicate,
+        layerId: "",
+        scope: "",
+      };
     }
   }
 
@@ -62,12 +91,9 @@ export class RawStore {
   }
 
   async makePointer(thread: string, layerId: string, msgIdFrom: number, msgIdTo: number): Promise<RawPointer> {
-    const data = await this.request(
-      "POST",
-      RAW.makePointer,
-      { thread, layer_id: layerId, msg_id_from: msgIdFrom, msg_id_to: msgIdTo },
-      true,
-    );
+    const body: Record<string, unknown> = { thread, msg_id_from: msgIdFrom, msg_id_to: msgIdTo };
+    if (layerId) body.layer_id = layerId;
+    const data = await this.request("POST", RAW.makePointer, body, true);
     return parsePointer(data);
   }
 
@@ -89,25 +115,14 @@ export class RawStore {
     return this.queue.status();
   }
 
-  private async postSave(input: SaveInput | QueuedRaw): Promise<{ local_id: number; created: boolean }> {
-    const data = await this.request(
-      "POST",
-      RAW.save,
-      {
-        thread: input.thread,
-        author: input.author,
-        body: input.body,
-        ext_id: input.ext_id,
-        scope: input.scope,
-        layer_id: input.layer_id,
-      },
-      true,
-    );
+  private async postSave(input: SaveInput | QueuedRaw): Promise<{ local_id: number; created: boolean; layer_id: string; scope: LayerScope }> {
+    const data = await this.request("POST", RAW.save, rawSaveBody(input), true);
     if (!data || typeof data !== "object" || typeof (data as { local_id?: unknown }).local_id !== "number") {
       throw new Error("raw-unreachable");
     }
     const row = data as { local_id: number; created?: boolean };
-    return { local_id: row.local_id, created: row.created !== false };
+    const layer = layerFromServer(data);
+    return { local_id: row.local_id, created: row.created !== false, layer_id: layer.layerId || input.layer_id, scope: layer.scope || input.scope };
   }
 
   private async request(method: "GET" | "POST", path: string, body: unknown, auth: boolean): Promise<unknown> {
@@ -119,7 +134,7 @@ export class RawStore {
     }
     let response: Response;
     try {
-      response = await fetchImpl(`${this.options.storeUrl.replace(/\/+$/, "")}${path}`, {
+      response = await fetchImpl(`${this.options.base.replace(/\/+$/, "")}${path}`, {
         method,
         headers,
         ...(body !== undefined ? { body: JSON.stringify(body) } : {}),

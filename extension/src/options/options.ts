@@ -1,5 +1,5 @@
 import { checkIcon } from "../ui/icons";
-import { connectedLine, isDefaultServer, savedTokenLine, validateServerUrl, validateToken, DEFAULT_SERVER } from "../domain/connection";
+import { canTestConnection, connectedLine, isDefaultServer, savedTokenLine, validateServerUrl, validateToken, DEFAULT_SERVER } from "../domain/connection";
 import type { SiteId } from "../shared/types";
 import { SITE_HOST } from "../shared/types";
 
@@ -211,9 +211,11 @@ async function mutate(message: unknown): Promise<void> {
 }
 
 function refreshSaveButton(): void {
-  const urlOk = validateServerUrl($<HTMLInputElement>("server-url").value) == null;
-  const tokenOk = !$("token-entry").hidden && validateToken($<HTMLInputElement>("agent-token").value).error == null;
-  $<HTMLButtonElement>("save-test").disabled = !(urlOk && tokenOk);
+  $<HTMLButtonElement>("save-test").disabled = !canTestConnection({
+    url: $<HTMLInputElement>("server-url").value,
+    token: $<HTMLInputElement>("agent-token").value,
+    savedToken: !$("token-saved").hidden,
+  });
 }
 
 function showUrlError(visible: boolean): void {
@@ -250,12 +252,14 @@ function clearFieldError(input: HTMLInputElement, errorId: string): void {
 async function saveAndTest(): Promise<void> {
   const urlInput = $<HTMLInputElement>("server-url");
   const tokenInput = $<HTMLInputElement>("agent-token");
+  const savedToken = !$("token-saved").hidden;
   tokenInput.value = tokenInput.value.trim();
   showUrlError(true);
-  showTokenError(true);
-  if (validateServerUrl(urlInput.value) || validateToken(tokenInput.value).error) return;
+  if (!savedToken) showTokenError(true);
+  if (validateServerUrl(urlInput.value)) return;
+  if (!savedToken && validateToken(tokenInput.value).error) return;
   const url = urlInput.value.trim();
-  const token = validateToken(tokenInput.value).token;
+  const token = savedToken ? "" : validateToken(tokenInput.value).token;
   $("conn-blocked").hidden = true;
   if (!isDefaultServer(url)) {
     const origin = new URL(url).origin + "/*";

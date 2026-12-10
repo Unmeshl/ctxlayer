@@ -138,18 +138,33 @@ export class CtxApi {
   }
 }
 
+/** Summary text, then the spec A.1 pointer and the via-extension marker, all inside body. */
+export function summaryBody(summary: string, pointer: RawPointer): string {
+  const encoded = JSON.stringify({
+    v: pointer.v,
+    store_id: pointer.store_id,
+    device_id: pointer.device_id,
+    thread: pointer.thread,
+    msg_id_from: pointer.msg_id_from,
+    msg_id_to: pointer.msg_id_to,
+    sha256: pointer.sha256,
+    scope: pointer.scope,
+    layer_id: pointer.layer_id,
+  });
+  return `${summary}\n\nvia extension\n${encoded}`;
+}
+
 export function summaryPayload(input: IngestSummaryInput): Record<string, unknown> {
-  return {
+  const payload: Record<string, unknown> = {
     thread: input.thread,
-    body: input.summary,
+    body: summaryBody(input.summary, input.pointer),
     external_id: input.externalId,
     target_scope: input.pointer.scope,
-    target_layer_id: input.pointer.layer_id,
     store_id: input.pointer.store_id,
     device_id: input.pointer.device_id,
-    pointer: input.pointer,
-    marker: "via extension",
   };
+  if (input.pointer.layer_id) payload.target_layer_id = input.pointer.layer_id;
+  return payload;
 }
 
 export function assertSummaryPayload(payload: unknown, rawBodies: string[], lineChars: number): void {

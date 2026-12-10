@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import {
+  canTestConnection,
   connectedLine,
   isDefaultServer,
   savedTokenLine,
@@ -22,6 +23,7 @@ describe("connection validation", () => {
     expect(html).toContain("From your ctxlayer agent settings. Sent only to the server above.");
     expect(html).toContain("Save and test");
     expect(html).toContain("Connect to ctxlayer first.");
+    expect(html).toContain('id="conn-blocked" role="status"');
     expect(validateServerUrl("")).toBe("Enter the server address.");
     expect(validateToken("")).toEqual({ token: "", error: "Paste your agent token." });
   });
@@ -43,7 +45,11 @@ describe("connection validation", () => {
     const line = savedTokenLine(token.slice(-4));
     expect(line).toBe("Token saved on this device only · ends in …9f3c");
     expect(line).not.toContain(token.slice(0, -4));
-    expect(shouldSaveConnection({ state: "connected", agent: "", checkedAt: 1 })).toBe(true);
+    expect(shouldSaveConnection({ state: "connected", agent: "", checkedAt: 1, layerId: "", scope: "" })).toBe(true);
+    expect(canTestConnection({ url: "http://127.0.0.1:8793", token: "", savedToken: true })).toBe(true);
+    expect(canTestConnection({ url: "http://example.com", token: "", savedToken: true })).toBe(false);
+    expect(canTestConnection({ url: "http://127.0.0.1:8793", token: "", savedToken: false })).toBe(false);
+    expect(canTestConnection({ url: "http://127.0.0.1:8793", token, savedToken: false })).toBe(true);
     expect(shouldSaveConnection({ state: "rejected" })).toBe(false);
     expect(shouldSaveConnection({ state: "wrong-room" })).toBe(false);
     expect(shouldSaveConnection({ state: "unreachable", host: "127.0.0.1:8793" })).toBe(false);

@@ -10,7 +10,7 @@ export interface QueuedRaw {
   ext_id: string;
   author: string;
   body: string;
-  scope: "org" | "team" | "personal";
+  scope: "org" | "team" | "personal" | "";
   enqueued_at: number;
 }
 
@@ -20,7 +20,7 @@ export interface EnqueueInput {
   ext_id: string;
   author: string;
   body: string;
-  scope: "org" | "team" | "personal";
+  scope: "org" | "team" | "personal" | "";
 }
 
 export interface EnqueueResult {

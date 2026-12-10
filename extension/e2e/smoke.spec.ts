@@ -21,26 +21,27 @@ test("unpacked extension inserts a preview and posts a summary, not the raw tail
     if (!worker) worker = await context.waitForEvent("serviceworker");
     const extensionId = new URL(worker.url()).host;
     await worker.evaluate(
-      async ({ api, raw }) => {
+      async ({ api }) => {
         await chrome.storage.local.set({
           "ctxlayer.settings": {
             credential: "",
-            apiBase: api,
+            serverUrl: api,
             thread: "room-1",
-            storeUrl: api,
             sites: { claude: true, chatgpt: false, grok: false },
             deviceId: "device-test",
             storeId: "ctx-local",
-            layerId: "web",
+            layerId: "",
+            scope: "",
             cap: 2000,
             autoSave: false,
             agent: "",
             lastConnectedAt: null,
             lastUpdatedAt: null,
+            checkedAt: null,
           },
         });
       },
-      { api: mock.api, raw: mock.raw },
+      { api: mock.api },
     );
 
     const options = await context.newPage();
@@ -52,6 +53,9 @@ test("unpacked extension inserts a preview and posts a summary, not the raw tail
     await expect(options.getByText(/Connected as ada/)).toBeVisible();
     await expect(options.getByText("Token saved on this device only · ends in …-key")).toBeVisible();
     await expect(options.locator("#agent-token")).toBeHidden();
+    await expect(options.getByRole("button", { name: "Save and test" })).toBeEnabled();
+    await options.getByRole("button", { name: "Save and test" }).click();
+    await expect(options.getByText(/Connected as ada/)).toBeVisible();
     await expect(options.locator("#autosave")).toHaveAttribute("aria-checked", "false");
 
     const chat = await context.newPage();
