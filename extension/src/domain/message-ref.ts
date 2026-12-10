@@ -13,6 +13,8 @@ import { conversationIdFromUrl, isNewChatPath, messageRole, normalizeMessageText
  * last 5 minutes, and only when no connected element still holds that job.
  * The prefix must end on a word boundary. Posted, failed, and canceled records
  * match only when the content key is exact. A site message id never prefix-binds.
+ * An exact match always registers the element as the holder. When that element
+ * is connected, any prefix binding of the same job is dropped.
  */
 
 /** The key for one chat element. */
@@ -46,8 +48,18 @@ export interface StoredMessage {
 const last = new WeakMap<Element, MessageRef>();
 /** The job key captured when this element queued or posted. Dies with the element. */
 const jobs = new WeakMap<Element, string>();
-/** Connected elements that already hold a job. A new reply must not take their key. */
-const owners = new Map<string, Set<Element>>();
+/** Holders of a job. WeakRefs so a detached element can be collected. */
+const owners = new Map<string, Set<WeakRef<Element>>>();
+
+export interface HoldInput {
+  element: Element;
+  contentKey: string;
+  site: string;
+  path: string;
+  role: string;
+  text: string;
+  siteMessageId?: string | null;
+}
 let pass: WeakMap<Element, MessageRef> | null = null;
 
 /** One mutation pass shares one computation. The next pass computes again. */
@@ -98,14 +110,42 @@ export function prefixAtWordBoundary(current: string, prior: string): boolean {
   return /[\s\p{P}]/u.test(current.charAt(prior.length));
 }
 
-function jobHeldByOther(jobKey: string, element?: Element): boolean {
+function connectedHolders(jobKey: string): Element[] {
   const set = owners.get(jobKey);
-  if (!set) return false;
-  for (const held of set) {
-    if (element && held === element) continue;
-    if (held.isConnected !== false) return true;
+  if (!set) return [];
+  const live: Element[] = [];
+  for (const ref of set) {
+    const held = ref.deref();
+    if (!held || held.isConnected === false) {
+      set.delete(ref);
+      continue;
+    }
+    live.push(held);
   }
-  return false;
+  if (set.size === 0) owners.delete(jobKey);
+  return live;
+}
+
+function jobHeldByOther(jobKey: string, element?: Element): boolean {
+  return connectedHolders(jobKey).some((held) => held !== element);
+}
+
+/** Drop prefix bindings once the element whose text is the job key is connected. */
+function releasePrefixHolders(jobKey: string): void {
+  const set = owners.get(jobKey);
+  if (!set) return;
+  for (const ref of [...set]) {
+    const held = ref.deref();
+    if (!held) {
+      set.delete(ref);
+      continue;
+    }
+    const content = last.get(held)?.key;
+    if (!content || content === jobKey) continue;
+    set.delete(ref);
+    jobs.delete(held);
+  }
+  if (set.size === 0) owners.delete(jobKey);
 }
 
 /**
@@ -126,7 +166,13 @@ export function bindStoredMessage(input: {
   stored: StoredMessage[];
 }): { messageKey: string; jobId: string } {
   const direct = input.stored.find((item) => item.messageKey === input.contentKey);
-  if (direct) return { messageKey: direct.messageKey, jobId: direct.jobId };
+  if (direct) {
+    if (input.element) {
+      rememberJob(input.element, direct.messageKey);
+      releasePrefixHolders(direct.messageKey);
+    }
+    return { messageKey: direct.messageKey, jobId: direct.jobId };
+  }
   if (input.siteMessageId?.trim()) return { messageKey: input.contentKey, jobId: "" };
   const now = input.now ?? Date.now();
   const current = normalizeMessageText(input.text);
@@ -143,7 +189,25 @@ export function bindStoredMessage(input: {
   matches.sort((a, b) => b.at - a.at);
   const best = matches[0];
   if (!best) return { messageKey: input.contentKey, jobId: "" };
+  if (input.element) rememberJob(input.element, best.messageKey);
   return { messageKey: best.messageKey, jobId: best.jobId };
+}
+
+/**
+ * One pass over the current elements. Exact holders are recorded first, which
+ * drops any prefix binding of that job, and only then does a free element
+ * take a queued job by prefix.
+ */
+export function holdMessages(items: HoldInput[], stored: StoredMessage[], now = Date.now()): void {
+  for (const item of items) {
+    if (!stored.some((row) => row.messageKey === item.contentKey)) continue;
+    rememberJob(item.element, item.contentKey);
+    releasePrefixHolders(item.contentKey);
+  }
+  for (const item of items) {
+    if (stored.some((row) => row.messageKey === item.contentKey)) continue;
+    bindStoredMessage({ ...item, now, stored });
+  }
 }
 
 export function readMessageRef(block: Element): MessageRef | null {
@@ -154,11 +218,24 @@ export function readMessageRef(block: Element): MessageRef | null {
 export function rememberJob(element: Element, jobKey: string): void {
   if (!jobKey) return;
   const previous = jobs.get(element);
-  if (previous && previous !== jobKey) owners.get(previous)?.delete(element);
+  if (previous && previous !== jobKey) dropHolder(previous, element);
   jobs.set(element, jobKey);
-  const held = owners.get(jobKey) ?? new Set<Element>();
-  held.add(element);
+  const held = owners.get(jobKey) ?? new Set<WeakRef<Element>>();
+  let seen = false;
+  for (const ref of held) {
+    if (ref.deref() === element) seen = true;
+  }
+  if (!seen) held.add(new WeakRef(element));
   owners.set(jobKey, held);
+}
+
+function dropHolder(jobKey: string, element: Element): void {
+  const set = owners.get(jobKey);
+  if (!set) return;
+  for (const ref of set) {
+    if (ref.deref() === element) set.delete(ref);
+  }
+  if (set.size === 0) owners.delete(jobKey);
 }
 
 export function rememberedJob(element: Element): string | null {

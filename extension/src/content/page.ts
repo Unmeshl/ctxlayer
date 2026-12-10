@@ -3,7 +3,7 @@ import { checkIcon, layersIcon, upIcon } from "../ui/icons";
 import { findComposer, findComposerBox, insertAtCaret, messageIsStreaming, messageOnBlock, readMessages, undoInsert, watchThread, type ChatMessage } from "../adapters/read";
 import { pillStyle, placeComposerPill, popoverPlacement, themeFromBackground, type Box } from "../domain/anchor";
 import { conversationIdFromUrl, isNewChatPath, shouldAutoPreview } from "../domain/external-id";
-import { beginMessagePass, bindStoredMessage, endMessagePass, messageRef, readMessageRef, rekeyMessageRefs, rememberJob, resolveMessageKey, shiftConversationKey, type StoredMessage } from "../domain/message-ref";
+import { beginMessagePass, endMessagePass, holdMessages, messageRef, readMessageRef, rekeyMessageRefs, rememberJob, resolveMessageKey, shiftConversationKey, type StoredMessage } from "../domain/message-ref";
 import { MOUNT_DEBOUNCE_MS, POST_STABLE_MS, clearPostingPill, nextPillTrack, postPillReady, previewWentStale, reconcileFlushedPosts, type PillTrack } from "../domain/post-ready";
 import type { InsertDraft } from "../domain/format";
 import { POST_COPY, alreadyPostedBody, batchPostedToast, conflictBody, postedToast, roomRejected, tooLateToCancel, waitingBody, waitingToast } from "../domain/post-copy";
@@ -285,21 +285,27 @@ async function resolveBlockKey(
   peers: { element: Element; text: string; siteMessageId?: string | null; role?: string }[],
 ): Promise<{ messageKey: string; jobId: string }> {
   const ref = await messageRef(block, { site, url: location.href, siteMessageId, text, role, peers });
-  const bound = bindStoredMessage({
-    contentKey: ref.key,
-    site,
-    path: conversationIdFromUrl(location.href),
-    role,
-    text,
-    siteMessageId,
-    element: block,
-    stored: storedMessages(site, status),
-  });
-  if (bound.messageKey !== ref.key) {
-    rememberJob(block, bound.messageKey);
-    liveMessageKeys.add(bound.messageKey);
-  }
-  return { messageKey: resolveMessageKey(block, ref.key, liveMessageKeys), jobId: bound.jobId };
+  const path = conversationIdFromUrl(location.href);
+  const stored = storedMessages(site, status);
+  holdMessages(
+    peers.flatMap((peer) => {
+      const contentKey = peer.element === block ? ref.key : readMessageRef(peer.element)?.key;
+      if (!contentKey) return [];
+      return [{
+        element: peer.element,
+        contentKey,
+        site,
+        path,
+        role: peer.role || role,
+        text: peer.text,
+        siteMessageId: peer.siteMessageId,
+      }];
+    }),
+    stored,
+  );
+  const messageKey = resolveMessageKey(block, ref.key, liveMessageKeys);
+  if (messageKey !== ref.key) liveMessageKeys.add(messageKey);
+  return { messageKey, jobId: stored.find((item) => item.messageKey === messageKey)?.jobId ?? "" };
 }
 
 function mountPost(site: SiteId, status: PageStatus, message: ChatMessage, messageKey: string, key: string, hosts: Map<string, HTMLElement>): void {

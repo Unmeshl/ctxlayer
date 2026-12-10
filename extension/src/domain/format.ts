@@ -1,3 +1,4 @@
+import { normalizeMessageText } from "./external-id";
 import type { ContextMessage } from "../shared/types";
 
 export interface InsertDraft {
@@ -30,7 +31,7 @@ export function formatInsert(input: {
   const messages = input.messages.map((m) => ({
     author: m.author,
     when: m.when || "",
-    body: (m.body || "").replace(/\s+/g, " ").trim(),
+    body: normalizeMessageText(m.body || ""),
   }));
   const full = render(input.room, input.timeLabel, summary, messages);
   if (!summary && messages.every((m) => !m.body)) {

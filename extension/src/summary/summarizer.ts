@@ -1,3 +1,5 @@
+import { normalizeMessageText } from "../domain/external-id";
+
 /** Local summarizer. The server never sees the raw turns, only whatever this returns. */
 export interface Summarizer {
   summarize(turns: { author: string; body: string }[]): string;
@@ -15,7 +17,7 @@ export class TrimmedExtractiveSummarizer implements Summarizer {
 
   summarize(turns: { author: string; body: string }[]): string {
     const lines = turns.map((turn) => {
-      const body = turn.body.replace(/\s+/g, " ").trim();
+      const body = normalizeMessageText(turn.body);
       return `${turn.author}: ${body.slice(0, this.lineChars)}`;
     });
     while (lines.length > 1 && estimateTokens(lines.join("\n")) > this.budgetTokens) {

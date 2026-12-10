@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { formatInsert } from "../src/domain/format";
 import { messageExternalId, normalizeMessageText, shouldAutoPreview, stableMessageKey } from "../src/domain/external-id";
-import { bindStoredMessage, messageRef, rememberJob, resetMessageRefCounts, resolveMessageKey } from "../src/domain/message-ref";
+import { bindStoredMessage, holdMessages, messageRef, rememberJob, resetMessageRefCounts, resolveMessageKey } from "../src/domain/message-ref";
+import { TrimmedExtractiveSummarizer } from "../src/summary/summarizer";
 import { AUTO_SAVE_HELP, POST_COPY, alreadyPostedBody, conflictBody, linkShown, tooLateToCancel } from "../src/domain/post-copy";
 import { MOUNT_DEBOUNCE_MS, POST_STABLE_MS, nextPillTrack, postPillReady, reconcileFlushedPosts, settledThreadPillMs } from "../src/domain/post-ready";
 import { hashBodies } from "../src/raw/hash";
@@ -126,12 +127,15 @@ describe("external id", () => {
     resetMessageRefCounts();
     const gone = { get isConnected() { return false; } } as Element;
     rememberJob(gone, partialKey);
+    let grownConnected = true;
+    const grownEl = { get isConnected() { return grownConnected; } } as Element;
     const replaced = bindStoredMessage({
-      contentKey: grownKey, site: "chatgpt", path: "/c/abc", role: "assistant", text: "partial plus more text", element: {} as Element, now, stored: [queued(partialKey, "partial")],
+      contentKey: grownKey, site: "chatgpt", path: "/c/abc", role: "assistant", text: "partial plus more text", element: grownEl, now, stored: [queued(partialKey, "partial")],
     });
     expect(replaced.messageKey).toBe(partialKey);
+    grownConnected = false;
     const reloaded = bindStoredMessage({
-      contentKey: grownKey, site: "chatgpt", path: "/c/abc", role: "assistant", text: "partial plus more text", now, stored: [queued(partialKey, "partial")],
+      contentKey: grownKey, site: "chatgpt", path: "/c/abc", role: "assistant", text: "partial plus more text", element: { get isConnected() { return true; } } as Element, now, stored: [queued(partialKey, "partial")],
     });
     expect(reloaded.messageKey).toBe(partialKey);
     const stillThere = { get isConnected() { return true; } } as Element;
@@ -164,6 +168,106 @@ describe("external id", () => {
       stored: [queued(partialKey, "partial")],
     }).messageKey).toBe(siteKey);
     expect(bindStoredMessage({ contentKey: userKey, site: "chatgpt", path: "/c/abc", role: "user", text: "partial plus more text", now, stored: [queued(partialKey, "partial")] }).messageKey).toBe(userKey);
+  });
+
+  it("keeps an exact holder through re-render and reload so a longer message cannot take the job", async () => {
+    const url = "https://claude.ai/chat/abc";
+    const path = "/chat/abc";
+    const now = Date.now();
+    const longText = "P3r x, an earlier and longer message";
+    const shortText = "P3r x";
+    const longKey = await stableMessageKey({ site: "claude", url, text: longText, role: "assistant" });
+    const shortKey = await stableMessageKey({ site: "claude", url, text: shortText, role: "assistant" });
+    const stored = [{ messageKey: shortKey, jobId: "job-s", role: "assistant", path, site: "claude", text: shortText, at: now, status: "waiting" as const }];
+    const live = (on: boolean) => {
+      let connected = on;
+      return {
+        get isConnected() { return connected; },
+        drop() { connected = false; },
+      } as Element & { drop(): void };
+    };
+    const hold = async (elements: { element: Element; text: string; key: string }[]) => {
+      for (const item of elements) {
+        await messageRef(item.element, { site: "claude", url, siteMessageId: null, text: item.text, role: "assistant" });
+      }
+      holdMessages(elements.map((item) => ({
+        element: item.element,
+        contentKey: item.key,
+        site: "claude",
+        path,
+        role: "assistant",
+        text: item.text,
+      })), stored, now);
+    };
+
+    resetMessageRefCounts();
+    const older = live(true);
+    const queued = live(true);
+    await hold([{ element: older, text: longText, key: longKey }, { element: queued, text: shortText, key: shortKey }]);
+    expect(resolveMessageKey(older, longKey)).toBe(longKey);
+    expect(resolveMessageKey(queued, shortKey)).toBe(shortKey);
+    queued.drop();
+    const queuedAgain = live(true);
+    await hold([{ element: older, text: longText, key: longKey }, { element: queuedAgain, text: shortText, key: shortKey }]);
+    expect(resolveMessageKey(older, longKey)).toBe(longKey);
+    expect(resolveMessageKey(queuedAgain, shortKey)).toBe(shortKey);
+
+    resetMessageRefCounts();
+    const olderFresh = live(true);
+    const queuedFresh = live(true);
+    await hold([{ element: olderFresh, text: longText, key: longKey }, { element: queuedFresh, text: shortText, key: shortKey }]);
+    expect(resolveMessageKey(olderFresh, longKey)).toBe(longKey);
+    expect(resolveMessageKey(queuedFresh, shortKey)).toBe(shortKey);
+
+    const body = "P4 body of the answer";
+    const prefix = "P4";
+    const extra = "P4 body of the answer and even more";
+    const bodyKey = await stableMessageKey({ site: "claude", url, text: body, role: "assistant" });
+    const prefixKey = await stableMessageKey({ site: "claude", url, text: prefix, role: "assistant" });
+    const extraKey = await stableMessageKey({ site: "claude", url, text: extra, role: "assistant" });
+    const pair = [
+      { messageKey: bodyKey, jobId: "job-b", role: "assistant", path, site: "claude", text: body, at: now, status: "waiting" as const },
+      { messageKey: prefixKey, jobId: "job-p", role: "assistant", path, site: "claude", text: prefix, at: now - 1, status: "waiting" as const },
+    ];
+    resetMessageRefCounts();
+    const bodyEl = live(true);
+    const prefixEl = live(true);
+    const extraEl = live(true);
+    for (const item of [
+      { element: bodyEl, text: body, key: bodyKey },
+      { element: prefixEl, text: prefix, key: prefixKey },
+      { element: extraEl, text: extra, key: extraKey },
+    ]) {
+      await messageRef(item.element, { site: "claude", url, siteMessageId: null, text: item.text, role: "assistant" });
+    }
+    holdMessages([
+      { element: bodyEl, contentKey: bodyKey, site: "claude", path, role: "assistant", text: body },
+      { element: prefixEl, contentKey: prefixKey, site: "claude", path, role: "assistant", text: prefix },
+      { element: extraEl, contentKey: extraKey, site: "claude", path, role: "assistant", text: extra },
+    ], pair, now);
+    expect(resolveMessageKey(extraEl, extraKey)).toBe(extraKey);
+    expect(resolveMessageKey(bodyEl, bodyKey)).toBe(bodyKey);
+    bodyEl.drop();
+    const bodyAgain = live(true);
+    await messageRef(bodyAgain, { site: "claude", url, siteMessageId: null, text: body, role: "assistant" });
+    rememberJob(extraEl, bodyKey);
+    holdMessages([
+      { element: bodyAgain, contentKey: bodyKey, site: "claude", path, role: "assistant", text: body },
+      { element: extraEl, contentKey: extraKey, site: "claude", path, role: "assistant", text: extra },
+    ], pair, now);
+    expect(resolveMessageKey(extraEl, extraKey)).toBe(extraKey);
+    expect(resolveMessageKey(bodyAgain, bodyKey)).toBe(bodyKey);
+
+    expect(new TrimmedExtractiveSummarizer().summarize([{ author: "user", body: "one\ntwo" }])).toBe("user: one\ntwo");
+    const draft = formatInsert({
+      room: "product-room",
+      timeLabel: "12:04 PM",
+      summary: "one\ntwo",
+      messages: [{ id: 1, author: "user", body: "one\ntwo", when: "" }],
+      cap: 2000,
+    });
+    expect(draft.text).toContain("one\ntwo");
+    expect(draft.text).not.toContain("one two");
   });
 
   it("does not auto-preview unless the switch is on", () => {
