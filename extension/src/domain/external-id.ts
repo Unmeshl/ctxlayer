@@ -40,24 +40,20 @@ export function isNewChatPath(path: string): boolean {
 /**
  * Identity of one chat message.
  * With the site's own message id: site and that id. The conversation path is left out.
- * Without an id: site, conversation path, a hash of the normalized text, a hash of the
- * nearest preceding different text (empty at the start of the thread), and the rank
- * among connected copies that share that text and that anchor.
+ * Without an id: site, conversation path, and a hash of the normalized text.
+ * The same text in one conversation is one post. Where it sits in the DOM is not part of the key.
  */
 export async function stableMessageKey(parts: {
   site: string;
   url: string;
   siteMessageId?: string | null;
   text: string;
-  anchorText?: string;
-  rank?: number;
 }): Promise<string> {
   const siteId = parts.siteMessageId?.trim() ?? "";
   if (siteId) return [parts.site, siteId].join("\u001f");
   const conversation = conversationIdFromUrl(parts.url);
   const textHash = await sha256(normalizeMessageText(parts.text));
-  const anchor = parts.anchorText?.trim() ? await sha256(normalizeMessageText(parts.anchorText)) : "";
-  return [parts.site, conversation, textHash, anchor, String(parts.rank ?? 0)].join("\u001f");
+  return [parts.site, conversation, textHash].join("\u001f");
 }
 
 async function sha256(text: string): Promise<string> {

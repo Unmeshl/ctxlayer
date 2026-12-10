@@ -9,7 +9,9 @@ GET /seen returns the upstream bodies (no credentials).
 """
 import importlib
 import importlib.util
+import inspect
 import json
+import os
 import sys
 import tempfile
 import threading
@@ -54,9 +56,52 @@ def load_package(ref: Path):
     return store, http, mockctx, Embedder
 
 
+def no_rate_limit_kwargs(http):
+    """Same switch as `ctx-local --no-rate-limits`. A tree with no limiter ignores it.
+
+    The default ingest burst is 20. This suite posts more than that in one burst.
+    """
+    os.environ["CTX_LOCAL_NO_RATE_LIMITS"] = "1"
+    os.environ["CTX_LOCAL_RATE_INGEST_BURST"] = "1000000"
+    os.environ["CTX_LOCAL_RATE_INGEST_PER_MIN"] = "1000000"
+    kwargs = {}
+    try:
+        params = inspect.signature(http.make_server).parameters
+    except (TypeError, ValueError):
+        params = {}
+    if "no_rate_limits" in params:
+        kwargs["no_rate_limits"] = True
+    if "rate_limits" in params:
+        kwargs["rate_limits"] = None
+    rate = sys.modules.get("ctx_local.ratelimit")
+    if rate is not None:
+        for name, value in vars(rate).items():
+            if isinstance(value, int) and ("BURST" in name or "PER_MIN" in name or "LIMIT" in name):
+                setattr(rate, name, 1_000_000)
+        for name in ("disable", "reset"):
+            fn = getattr(rate, name, None)
+            if callable(fn):
+                try:
+                    fn()
+                except TypeError:
+                    pass
+    return kwargs
+
+
 def main():
     ref = Path(sys.argv[1])
+    os.environ["CTX_LOCAL_NO_RATE_LIMITS"] = "1"
+    os.environ["CTX_LOCAL_RATE_INGEST_BURST"] = "1000000"
+    os.environ["CTX_LOCAL_RATE_INGEST_PER_MIN"] = "1000000"
     store_mod, http, mockctx, Embedder = load_package(ref)
+    rate_path = ref / "ratelimit.py"
+    if rate_path.exists() and "ctx_local.ratelimit" not in sys.modules:
+        path = rate_path
+        spec = importlib.util.spec_from_file_location("ctx_local.ratelimit", path)
+        mod = importlib.util.module_from_spec(spec)
+        mod.__package__ = "ctx_local"
+        sys.modules["ctx_local.ratelimit"] = mod
+        spec.loader.exec_module(mod)
     mock = mockctx.MockCtx()
     mock.tokens["forge"] = "cred-forge-0123456789abcdef"
     mock.tokens["ghost"] = "cred-ghost-0123456789abcdef"
@@ -84,7 +129,7 @@ def main():
     if registry.error:
         raise SystemExit(registry.error)
     auth = AgentCredentialAuth(mock.url, registry, ttl=60)
-    srv = http.make_server(store, None, "127.0.0.1", 0, auth=auth)
+    srv = http.make_server(store, None, "127.0.0.1", 0, auth=auth, **no_rate_limit_kwargs(http))
     threading.Thread(target=srv.serve_forever, daemon=True).start()
 
     class Control(BaseHTTPRequestHandler):

@@ -3,8 +3,8 @@ import { checkIcon, layersIcon, upIcon } from "../ui/icons";
 import { findComposer, findComposerBox, insertAtCaret, messageIsStreaming, messageOnBlock, readMessages, undoInsert, watchThread, type ChatMessage } from "../adapters/read";
 import { pillStyle, placeComposerPill, popoverPlacement, themeFromBackground, type Box } from "../domain/anchor";
 import { conversationIdFromUrl, isNewChatPath, shouldAutoPreview } from "../domain/external-id";
-import { beginMessagePass, endMessagePass, messageRef, readMessageRef, rekeyMessageRefs } from "../domain/message-ref";
-import { MOUNT_DEBOUNCE_MS, POST_STABLE_MS, clearPostingPill, nextPillTrack, postPillReady, previewWentStale, type PillTrack } from "../domain/post-ready";
+import { beginMessagePass, endMessagePass, messageRef, readMessageRef, rekeyMessageRefs, rememberJob, resolveMessageKey, shiftConversationKey } from "../domain/message-ref";
+import { MOUNT_DEBOUNCE_MS, POST_STABLE_MS, clearPostingPill, nextPillTrack, postPillReady, previewWentStale, reconcileFlushedPosts, type PillTrack } from "../domain/post-ready";
 import type { InsertDraft } from "../domain/format";
 import { POST_COPY, batchPostedToast, postedToast, roomRejected, waitingBody, waitingToast } from "../domain/post-copy";
 import { formatClock } from "../domain/format";
@@ -35,6 +35,9 @@ interface PageStatus {
 
 const seenAuto = new Set<string>();
 const textSeen = new Map<string, PillTrack>();
+/** Message keys that still have a job or a posted record. The element pointer is used only while its key is here. */
+let liveMessageKeys = new Set<string>();
+let statusEpoch = 0;
 let requestMount: () => void = () => undefined;
 const pageId = crypto.randomUUID();
 let conversationPath = "";
@@ -95,7 +98,11 @@ export function startPage(site: SiteId, base: SiteSelectors): void {
       return;
     }
     if (message.type === "posts-flushed") {
+      statusEpoch += 1;
+      status = { ...status, posts: reconcileFlushedPosts(status.posts ?? [], message) };
+      liveMessageKeys = new Set(messageKeysOf(status));
       applyFlush(site, status, hosts, message);
+      void refreshPill();
       sendResponse({ ok: true });
     }
   });
@@ -113,17 +120,21 @@ export function startPage(site: SiteId, base: SiteSelectors): void {
   };
 
   async function mountFresh(): Promise<void> {
+    const epoch = ++statusEpoch;
     try {
       const next = (await chrome.runtime.sendMessage({ type: "page-status", site })) as PageStatus | undefined;
+      if (epoch !== statusEpoch) return;
       if (next) {
         status = next;
+        liveMessageKeys = new Set(messageKeysOf(status));
         activeRoom = status.room || activeRoom;
         if (next.selectors) selectors = next.selectors;
       }
     } catch {
       /* keep the last status and still paint */
     }
-    await mount(site, selectors, status, hosts);
+    if (epoch !== statusEpoch) return;
+    await mount(site, selectors, status, hosts, epoch);
   }
 
   refreshPill = mountFresh;
@@ -143,6 +154,7 @@ export function startPage(site: SiteId, base: SiteSelectors): void {
         if (!isNewChatPath(from) || isNewChatPath(next)) return;
         const blocks = readMessages(document, selectors).map((message) => message.block);
         rekeyMessageRefs(blocks, { site, fromPath: from, toPath: next });
+        liveMessageKeys = new Set([...liveMessageKeys].map((key) => shiftConversationKey(key, site, from, next)));
         void chrome.runtime.sendMessage({ type: "rekey-posts", site, fromPath: from, toPath: next, pageId });
       });
       window.addEventListener("resize", () => schedule(draw));
@@ -161,7 +173,11 @@ function schedule(draw: () => void): void {
 let mountGeneration = 0;
 let pillWait = 0;
 
-async function mount(site: SiteId, selectors: SiteSelectors, status: PageStatus, hosts: Map<string, HTMLElement>): Promise<void> {
+function messageKeysOf(status: PageStatus): string[] {
+  return (status.posts ?? []).map((job) => job.messageKey).filter((key): key is string => Boolean(key));
+}
+
+async function mount(site: SiteId, selectors: SiteSelectors, status: PageStatus, hosts: Map<string, HTMLElement>, epoch = statusEpoch): Promise<void> {
   const generation = ++mountGeneration;
   activeSelectors = selectors;
   mountComposer(selectors, hosts);
@@ -183,10 +199,10 @@ async function mount(site: SiteId, selectors: SiteSelectors, status: PageStatus,
     const ready = postPillReady(track, now, streaming, last);
     if (!ready) waitMs = Math.max(waitMs, Math.max(POST_STABLE_MS - (now - track.changedAt), 0));
     const ref = await messageRef(message.block, { site, url: location.href, siteMessageId: message.siteId, text: message.text, peers });
-    return { message, messageKey: ref.key, pillKey: key, ready };
+    return { message, messageKey: resolveMessageKey(message.block, ref.key, liveMessageKeys), pillKey: key, ready };
   }));
   endMessagePass();
-  if (generation !== mountGeneration) return;
+  if (generation !== mountGeneration || epoch !== statusEpoch) return;
   window.clearTimeout(pillWait);
   if (waitMs > 0) pillWait = window.setTimeout(() => requestMount(), waitMs);
   const live = new Set<string>(["composer", "selection"]);
@@ -362,7 +378,7 @@ function currentMessage(selectors: SiteSelectors, message: ChatMessage): ChatMes
 }
 
 function currentKey(block: Element): string {
-  return readMessageRef(block)?.key ?? "";
+  return resolveMessageKey(block, readMessageRef(block)?.key ?? "", liveMessageKeys);
 }
 
 async function openPost(root: ShadowRoot, site: SiteId, status: PageStatus, selectors: SiteSelectors, message: ChatMessage, generation: number): Promise<void> {
@@ -370,7 +386,8 @@ async function openPost(root: ShadowRoot, site: SiteId, status: PageStatus, sele
   const peers = readMessages(document, selectors).map((item) => ({ element: item.block, text: item.text, siteMessageId: item.siteId }));
   if (!peers.some((item) => item.element === opened.block)) peers.push({ element: opened.block, text: opened.text, siteMessageId: opened.siteId });
   const ref = await messageRef(opened.block, { site, url: location.href, siteMessageId: opened.siteId, text: opened.text, peers });
-  const messageKey = ref.key;
+  const messageKey = resolveMessageKey(opened.block, ref.key, liveMessageKeys);
+  if (messageKey !== ref.key) rememberJob(opened.block, messageKey);
   const previewedText = opened.text;
   const result = (await chrome.runtime.sendMessage({
     type: "preview-post",
@@ -392,6 +409,10 @@ async function openPost(root: ShadowRoot, site: SiteId, status: PageStatus, sele
     queuedAt?: number | null;
     failReason?: "" | "rejected" | "forbidden" | "conflict";
   };
+  if (result.state === "queued" || result.state === "failed" || result.state === "expired" || result.already) {
+    rememberJob(opened.block, messageKey);
+    liveMessageKeys.add(messageKey);
+  }
   if (result.state === "queued") {
     openWaiting(root, result.room || status.room, opened.block, result.queuedAt ?? Date.now());
     return;
@@ -505,6 +526,8 @@ async function openPost(root: ShadowRoot, site: SiteId, status: PageStatus, sele
         return;
       }
       if (sent?.kind === "queued") {
+        rememberJob(fresh.block, confirmKey);
+        liveMessageKeys.add(confirmKey);
         paintWaiting(pill);
         const block = fresh.block;
         toast(root, waitingToast(result.room || status.room), { icon: "none", action: { label: POST_COPY.cancelPost, onClick: () => void cancelQueued(root, currentKey(block), pill, result.room || status.room) } });
@@ -512,6 +535,8 @@ async function openPost(root: ShadowRoot, site: SiteId, status: PageStatus, sele
         return;
       }
       if (sent?.kind === "failed") {
+        rememberJob(fresh.block, confirmKey);
+        liveMessageKeys.add(confirmKey);
         const reason = sent.reason === "forbidden" ? "forbidden" : sent.reason === "conflict" ? "conflict" : "rejected";
         const room = result.room || status.room;
         paintFailed(pill, false);
@@ -546,6 +571,8 @@ async function openPost(root: ShadowRoot, site: SiteId, status: PageStatus, sele
         if (pill) restorePill(pill, status);
         return;
       }
+      rememberJob(fresh.block, confirmKey);
+      liveMessageKeys.add(confirmKey);
       if (pill) {
         const when = new Date().toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" });
         pill.removeAttribute("disabled");
@@ -819,6 +846,7 @@ async function cancelQueued(root: ShadowRoot, key: string, pill: Element | null,
     toast(root, postedToast(room));
     return;
   }
+  liveMessageKeys.delete(key);
   restorePill(pill, { room: "" } as PageStatus);
   toast(root, POST_COPY.canceledToast, { icon: "none" });
 }
@@ -861,7 +889,12 @@ function applyFlush(site: SiteId, status: PageStatus, hosts: Map<string, HTMLEle
     if (item.site !== site) continue;
     paintFailed(pillFor(item.messageKey), true);
   }
-  if (message.failed && message.failed.site === site) paintFailed(pillFor(message.failed.messageKey), false);
+  if (message.failed && message.failed.site === site) {
+    const pill = pillFor(message.failed.messageKey);
+    paintFailed(pill, false);
+    const root = pill?.getRootNode();
+    if (root instanceof ShadowRoot) root.querySelector(".toast")?.remove();
+  }
   if (sent.length) {
     const root = pillFor(sent[0].messageKey)?.getRootNode();
     if (root instanceof ShadowRoot) toast(root, batchPostedToast(sent[0].room || status.room, sent.length), { icon: "check" });

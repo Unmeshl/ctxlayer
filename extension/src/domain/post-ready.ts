@@ -42,6 +42,28 @@ export function clearPostingPill(pill: Element): void {
   pill.classList.remove("busy", "warn", "danger", "done");
 }
 
+export interface FlushedPost {
+  messageKey?: string;
+  status: "waiting" | "failed" | "expired" | "posted";
+}
+
+/** A flush is a status refresh. A 409 is failed, so the pill leaves Waiting. */
+export function reconcileFlushedPosts<T extends FlushedPost>(
+  posts: T[],
+  flush: { sent?: { messageKey?: string }[]; expired?: { messageKey?: string }[]; failed?: { messageKey?: string } | null },
+): T[] {
+  const next = posts.map((post) => ({ ...post }));
+  const mark = (key: string | undefined, status: T["status"]) => {
+    if (!key) return;
+    const found = next.find((post) => post.messageKey === key);
+    if (found) found.status = status;
+  };
+  for (const item of flush.sent ?? []) mark(item.messageKey, "posted");
+  for (const item of flush.expired ?? []) mark(item.messageKey, "expired");
+  if (flush.failed) mark(flush.failed.messageKey, "failed");
+  return next;
+}
+
 /** How soon a settled thread can show its pills: the mount debounce alone. */
 export function settledThreadPillMs(): number {
   return MOUNT_DEBOUNCE_MS;

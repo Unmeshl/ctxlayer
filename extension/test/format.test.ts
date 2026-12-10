@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest";
 import { formatInsert } from "../src/domain/format";
 import { messageExternalId, stableMessageKey, shouldAutoPreview } from "../src/domain/external-id";
-import { MOUNT_DEBOUNCE_MS, POST_STABLE_MS, nextPillTrack, postPillReady, settledThreadPillMs } from "../src/domain/post-ready";
+import { messageRef, rememberJob, resolveMessageKey } from "../src/domain/message-ref";
+import { POST_COPY } from "../src/domain/post-copy";
+import { MOUNT_DEBOUNCE_MS, POST_STABLE_MS, nextPillTrack, postPillReady, reconcileFlushedPosts, settledThreadPillMs } from "../src/domain/post-ready";
 import { hashBodies } from "../src/raw/hash";
 import { createHash } from "node:crypto";
 import { DEFAULT_SETTINGS } from "../src/shared/settings";
@@ -60,9 +62,12 @@ describe("external id", () => {
     const grown = await stableMessageKey({ site: "chatgpt", url: "https://chatgpt.com/c/other", text: "QA partial PLUS FINAL ANSWER", siteMessageId: "turn-1" });
     expect(grown).toBe(partial);
     expect(partial).toBe("chatgpt\u001fturn-1");
-    const first = await stableMessageKey({ site: "claude", url, text: "OK", anchorText: "ask", rank: 0 });
-    const second = await stableMessageKey({ site: "claude", url, text: "OK", anchorText: "other", rank: 0 });
-    expect(first).not.toBe(second);
+    const first = await stableMessageKey({ site: "claude", url, text: "OK" });
+    const second = await stableMessageKey({ site: "claude", url, text: "OK" });
+    expect(first).toBe(second);
+    expect(first.split("\u001f")).toHaveLength(3);
+    const different = await stableMessageKey({ site: "claude", url, text: "Nope" });
+    expect(different).not.toBe(first);
     expect(first.split("\u001f")[1]).toBe("/chat/abc12345");
     const settled = nextPillTrack(undefined, "done", 0);
     expect(postPillReady(settled, 0, false)).toBe(true);
@@ -76,6 +81,24 @@ describe("external id", () => {
     expect(ready.every(Boolean)).toBe(true);
     expect(settledThreadPillMs()).toBe(MOUNT_DEBOUNCE_MS);
     expect(settledThreadPillMs()).toBeLessThan(500);
+  });
+
+  it("keeps a grown element's job, and a 409 leaves Waiting", async () => {
+    const url = "https://claude.ai/chat/abc12345";
+    const block = {} as Element;
+    const partial = await messageRef(block, { site: "claude", url, siteMessageId: null, text: "partial" });
+    rememberJob(block, partial.key);
+    const grown = await messageRef(block, { site: "claude", url, siteMessageId: null, text: "partial PLUS FINAL" });
+    expect(grown.key).not.toBe(partial.key);
+    expect(resolveMessageKey(block, grown.key, new Set([partial.key]))).toBe(partial.key);
+    expect(resolveMessageKey(block, grown.key, new Set())).toBe(grown.key);
+    const posts = reconcileFlushedPosts(
+      [{ messageKey: partial.key, status: "waiting" as const }],
+      { failed: { messageKey: partial.key } },
+    );
+    expect(posts[0]?.status).toBe("failed");
+    expect(POST_COPY.failedPill).toBe("! Not posted");
+    expect(POST_COPY.failedPill).not.toBe(POST_COPY.waitingPill);
   });
 
   it("does not auto-preview unless the switch is on", () => {

@@ -94,7 +94,7 @@ export function rekeyNewChatJobs(
     if (job.pageId !== input.pageId) continue;
     if (job.status !== "waiting" && job.status !== "failed") continue;
     const parts = (job.messageKey ?? "").split("\u001f");
-    if (parts.length < 4 || parts[0] !== input.site || parts[1] !== input.fromPath) continue;
+    if (parts.length < 3 || parts[0] !== input.site || parts[1] !== input.fromPath) continue;
     parts[1] = input.toPath;
     job.messageKey = parts.join("\u001f");
     job.path = input.toPath;
