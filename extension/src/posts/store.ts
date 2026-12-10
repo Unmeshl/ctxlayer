@@ -48,6 +48,29 @@ export class PostStore {
   }
 
   /**
+   * Record a job the user approved. A waiting or leased job is left as it is,
+   * so a second confirm cannot clear the claim and send it again.
+   */
+  ensureWaiting(job: PostJob): Promise<PostJob> {
+    return this.lock(async () => {
+      const db = await openDb(this.factory, this.dbName);
+      try {
+        return await txDone(db, async (jobs) => {
+          const existing = await request<PostJob | undefined>(jobs.get(job.key));
+          if (existing && existing.status === "waiting") return existing;
+          const next: PostJob = existing && existing.status === "failed"
+            ? { ...existing, status: "waiting", failReason: "", claimedAt: null }
+            : { ...job, status: "waiting", failReason: "", claimedAt: null };
+          await request(jobs.put(next));
+          return next;
+        });
+      } finally {
+        db.close();
+      }
+    });
+  }
+
+  /**
    * Take the job for this flush. One readwrite transaction reads claimedAt and writes it,
    * so two stores cannot both win. A claim younger than the lease is left alone.
    */

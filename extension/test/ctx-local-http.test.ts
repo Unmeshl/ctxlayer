@@ -239,6 +239,57 @@ describe("extension client against real http_server.py and mockctx", () => {
     expect(ingestCount(await (await fetch(`${control}/seen`)).json()) - before).toBe(1);
   });
 
+  it("confirm overlapping a flush, and a double confirm, each ingest once", async () => {
+    const name = "confirm-flight";
+    const left = new PostStore(indexedDB, name);
+    const right = new PostStore(indexedDB, name);
+    const job = {
+      key: "confirm-ext",
+      externalId: "confirm-ext",
+      extId: "confirm",
+      thread: "confirm-room",
+      role: "user" as const,
+      raw: "confirm raw",
+      summary: "confirm summary",
+      scope: "" as const,
+      layerId: "",
+      site: "claude",
+      path: "/chat",
+      index: 3,
+      generation: 0,
+      enqueuedAt: Date.now(),
+      phase: "save" as const,
+      localId: null,
+      pointer: null,
+      status: "waiting" as const,
+      failReason: "" as const,
+      claimedAt: null,
+      sentAt: null,
+    };
+    await left.put(job);
+    const rawStore = new RawStore({ base, token, queue: new RawQueue(indexedDB, () => Date.now(), "confirm-raw") });
+    const api = new CtxApi({ base, token, sleep: async () => undefined, attempts: 1 });
+    const settings = { ...DEFAULT_SETTINGS, credential: token, serverUrl: base, thread: "confirm-room", layerId: "", scope: "" as const };
+    const input = { raw: job.raw, approved: job.summary, role: job.role, extId: job.extId, externalId: job.externalId, site: job.site, path: job.path, index: job.index };
+    const before = ingestCount(await (await fetch(`${control}/seen`)).json());
+    await Promise.all([
+      sendApprovedPost(settings, input, { api, raw: rawStore, posts: left }),
+      flushPostJobs(settings, { api, raw: rawStore, posts: right }),
+    ]);
+    expect(ingestCount(await (await fetch(`${control}/seen`)).json()) - before).toBe(1);
+
+    const againName = "confirm-twice";
+    const a = new PostStore(indexedDB, againName);
+    const b = new PostStore(indexedDB, againName);
+    const second = { ...input, raw: "second raw", approved: "second summary", extId: "twice", externalId: "twice-ext" };
+    const mid = ingestCount(await (await fetch(`${control}/seen`)).json());
+    await Promise.all([
+      sendApprovedPost(settings, second, { api, raw: rawStore, posts: a }),
+      sendApprovedPost(settings, second, { api, raw: rawStore, posts: b }),
+    ]);
+    expect(ingestCount(await (await fetch(`${control}/seen`)).json()) - mid).toBe(1);
+  });
+
   it("queues a post while the server is unreachable and ingests it once after flush", async () => {
     let up = false;
     const posts = new PostStore(indexedDB, "queued-post");

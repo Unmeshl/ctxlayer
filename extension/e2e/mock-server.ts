@@ -44,6 +44,11 @@ export async function startMock(apiPort = 0): Promise<{
 
 function onApi(req: IncomingMessage, res: ServerResponse, hits: Hit[]): void {
   const url = req.url ?? "/";
+  if (req.method === "GET" && url.startsWith("/blank")) {
+    res.writeHead(200, { "content-type": "text/html" });
+    res.end("<!doctype html><html><body><p>No composer here.</p></body></html>");
+    return;
+  }
   if (req.method === "GET" && url.startsWith("/chat")) {
     res.writeHead(200, { "content-type": "text/html" });
     res.end(chatPage());
@@ -132,5 +137,8 @@ function listen(server: ReturnType<typeof createServer>, port = 0): Promise<numb
 }
 
 function close(server: ReturnType<typeof createServer>): Promise<void> {
-  return new Promise((resolve, reject) => server.close((error) => (error ? reject(error) : resolve())));
+  return new Promise((resolve, reject) => {
+    server.closeAllConnections();
+    server.close((error) => (error ? reject(error) : resolve()));
+  });
 }

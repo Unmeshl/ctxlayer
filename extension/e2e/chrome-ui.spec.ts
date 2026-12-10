@@ -1,0 +1,86 @@
+import { chromium, expect, test } from "@playwright/test";
+import path from "node:path";
+import { startMock } from "./mock-server";
+
+test("popup is 360px, a failed retest shows one state, and a page without a composer has no pill", async () => {
+  const mock = await startMock(8793);
+  const extension = path.resolve("dist");
+  const context = await chromium.launchPersistentContext("", {
+    headless: false,
+    args: [
+      `--disable-extensions-except=${extension}`,
+      `--load-extension=${extension}`,
+      "--no-first-run",
+      "--no-sandbox",
+      "--disable-dev-shm-usage",
+      "--disable-features=DisableLoadExtensionCommandLineSwitch",
+    ],
+  });
+  try {
+    let worker = context.serviceWorkers()[0];
+    if (!worker) worker = await context.waitForEvent("serviceworker");
+    const extensionId = new URL(worker.url()).host;
+    await worker.evaluate(async (api) => {
+      await chrome.storage.local.set({
+        "ctxlayer.settings": {
+          credential: "test-key",
+          serverUrl: api,
+          thread: "room-1",
+          sites: { claude: true, chatgpt: false, grok: false },
+          deviceId: "device-test",
+          storeId: "ctx-local",
+          layerId: "",
+          scope: "",
+          cap: 2000,
+          autoSave: false,
+          agent: "ada",
+          lastConnectedAt: Date.now(),
+          lastUpdatedAt: null,
+          checkedAt: Date.now(),
+          recentRooms: [],
+        },
+      });
+    }, mock.api);
+
+    const popup = await context.newPage();
+    await popup.goto(`chrome-extension://${extensionId}/popup.html`);
+    expect((await popup.locator("body.popup-page").boundingBox())?.width).toBe(360);
+    expect((await popup.locator(".popup").boundingBox())?.width).toBe(360);
+
+    const options = await context.newPage();
+    await options.goto(`chrome-extension://${extensionId}/options.html`);
+    await expect(options.locator("#claude-status")).toHaveText("Prompt box not found · the page may have changed");
+
+    const blank = await context.newPage();
+    await blank.goto(`${mock.api}/blank`);
+    await worker.evaluate(async (url) => {
+      const tabs = await chrome.tabs.query({});
+      const tab = tabs.find((item) => item.url === url);
+      if (!tab?.id) throw new Error("blank tab missing");
+      await chrome.scripting.executeScript({ target: { tabId: tab.id }, files: ["content-claude.js"] });
+    }, blank.url());
+    await expect(blank.getByRole("button", { name: "Room context" })).toHaveCount(0);
+
+    const save = options.getByRole("button", { name: "Save and test" });
+    await expect(save).toBeEnabled();
+    await options.evaluate(() => {
+      const nodes = [document.getElementById("conn-result"), document.getElementById("save-test")].filter((node): node is HTMLElement => node != null);
+      const seen: string[] = [];
+      (window as unknown as { __seen: string[] }).__seen = seen;
+      for (const node of nodes) {
+        new MutationObserver(() => seen.push(node.textContent ?? "")).observe(node, { childList: true, subtree: true, characterData: true });
+      }
+    });
+    await mock.close();
+    await save.click();
+    await expect(options.locator("#connection .banner:visible")).toHaveCount(1);
+    await expect(options.locator("#conn-result")).toContainText("Can't reach ctxlayer");
+    await expect(options.getByText("Connected as")).toHaveCount(0);
+    await expect(options.locator("#conn-blocked")).toBeHidden();
+    const seen = await options.evaluate(() => (window as unknown as { __seen: string[] }).__seen.join("\n"));
+    expect(seen).toContain("Testing…");
+  } finally {
+    await context.close();
+    await mock.close().catch(() => undefined);
+  }
+});

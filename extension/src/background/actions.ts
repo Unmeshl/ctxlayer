@@ -1,6 +1,6 @@
 import { CtxApi } from "../api/client";
 import { formatClock, formatInsert, type InsertDraft } from "../domain/format";
-import { stepPost, type FailReason, type PostJob, type StepOutcome } from "../posts/job";
+import { stepPost, type FailReason, type PostJob } from "../posts/job";
 import type { PostStore } from "../posts/store";
 import type { RawStore, SaveInput } from "../raw/client";
 import { POST_CAP } from "../shared/settings";
@@ -89,12 +89,9 @@ export async function sendApprovedPost(
     sentAt: null,
   };
   await dropExpiredSiblings(deps.posts, job);
-  if (job.status === "failed") {
-    job.status = "waiting";
-    job.failReason = "";
-  }
-  await deps.posts.put(job);
-  return outcomeOf(await stepPost(job, postDeps(settings, deps, now)));
+  const stored = await deps.posts.ensureWaiting(job);
+  const report = await flushPostJobs(settings, deps);
+  return resultFor(stored.key, report);
 }
 
 const flushFlights = new WeakMap<PostStore, Promise<{ sent: PostJob[]; failed: PostJob | null; expired: PostJob[] }>>();
@@ -188,9 +185,9 @@ async function dropExpiredSiblings(posts: PostStore, job: PostJob): Promise<void
   }
 }
 
-function outcomeOf(outcome: StepOutcome): PostResult {
-  if (outcome.type === "done") return { kind: "posted", duplicate: false };
-  if (outcome.type === "failed") return { kind: "failed", reason: outcome.job.failReason };
-  if (outcome.type === "expired") return { kind: "expired" };
+function resultFor(key: string, report: { sent: PostJob[]; failed: PostJob | null; expired: PostJob[] }): PostResult {
+  if (report.sent.some((job) => job.key === key)) return { kind: "posted", duplicate: false };
+  if (report.failed?.key === key) return { kind: "failed", reason: report.failed.failReason || "rejected" };
+  if (report.expired.some((job) => job.key === key)) return { kind: "expired" };
   return { kind: "queued" };
 }

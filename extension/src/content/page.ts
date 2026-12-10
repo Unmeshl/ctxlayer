@@ -114,20 +114,19 @@ function mount(site: SiteId, selectors: SiteSelectors, status: PageStatus, hosts
 }
 
 function mountComposer(selectors: SiteSelectors, hosts: Map<string, HTMLElement>): void {
+  const composer = findComposer(document, selectors);
+  const box = composer ? findComposerBox(composer, selectors) : null;
+  if (!box) {
+    hosts.get("composer")?.remove();
+    hosts.delete("composer");
+    return;
+  }
   let host = hosts.get("composer");
   if (!host) {
     host = makeHost("composer");
     hosts.set("composer", host);
     const pill = button(host.shadowRoot!, "rc-pill", [layersIcon(), "Room context"], "Room context");
     pill.addEventListener("click", () => void openInsert(host!.shadowRoot!, selectors));
-  }
-  const composer = findComposer(document, selectors);
-  const box = composer ? findComposerBox(composer, selectors) : null;
-  if (!box) {
-    host.className = "layer fallback";
-    document.body.append(host);
-    themeHost(host, null);
-    return;
   }
   if (host.previousElementSibling !== box) box.insertAdjacentElement("afterend", host);
   const rect = box.getBoundingClientRect();
@@ -340,72 +339,80 @@ async function openPost(root: ShadowRoot, site: SiteId, status: PageStatus, mess
     if (event.key === "Escape") pop.close();
   });
 
+  let confirming = false;
   async function confirm(): Promise<void> {
-    const pill = root.querySelector(".pbtn");
-    if (pill) {
-      pill.setAttribute("disabled", "true");
-      pill.setAttribute("aria-busy", "true");
-      pill.classList.add("busy");
-      pill.replaceChildren(spin(), document.createTextNode("Posting…"));
+    if (confirming) return;
+    confirming = true;
+    postBtn.disabled = true;
+    try {
+      const pill = root.querySelector(".pbtn");
+      if (pill) {
+        pill.setAttribute("disabled", "true");
+        pill.setAttribute("aria-busy", "true");
+        pill.classList.add("busy");
+        pill.replaceChildren(spin(), document.createTextNode("Posting…"));
+      }
+      const approved = area.value;
+      pop.close();
+      const sent = (await chrome.runtime.sendMessage({
+        type: "confirm-post",
+        site,
+        path: location.pathname,
+        index: message.index,
+        role: message.role,
+        raw: message.text,
+        approved,
+        externalId: result.externalId,
+        generation,
+      })) as { ok?: boolean; kind?: string; reason?: string };
+      if (sent?.kind === "queued") {
+        paintWaiting(pill);
+        toast(root, waitingToast(result.room || status.room), { icon: "none", action: { label: POST_COPY.cancelPost, onClick: () => void cancelQueued(root, result.externalId ?? "", pill) } });
+        return;
+      }
+      if (sent?.kind === "failed") {
+        const reason = sent.reason === "forbidden" ? "forbidden" : "rejected";
+        const room = result.room || status.room;
+        paintFailed(pill, false);
+        toast(root, reason === "forbidden" ? roomRejected(room) : POST_COPY.tokenRejected, { icon: "none" });
+        openFailed(root, room, result.externalId ?? "", reason);
+        return;
+      }
+      if (sent?.kind === "expired") {
+        paintFailed(pill, true);
+        toast(root, POST_COPY.expiredBody, { icon: "none" });
+        openExpired(root, site, status, message, result.externalId ?? "");
+        return;
+      }
+      if (!sent?.ok) {
+        const again = popover(root, `Post to ${result.room || status.room}`, "below");
+        again.body.append(banner("err", "alert", "Couldn’t post", "Can’t reach ctxlayer. Nothing was sent. Your text is kept."));
+        const kept = document.createElement("textarea");
+        kept.className = "ta";
+        kept.value = approved;
+        again.body.append(kept);
+        again.footer.append(
+          smallButton("Cancel", false, () => again.close()),
+          smallButton("Try again", true, () => {
+            area.value = kept.value;
+            again.close();
+            void confirm();
+          }),
+        );
+        if (pill) restorePill(pill, status);
+        return;
+      }
+      if (pill) {
+        const when = new Date().toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" });
+        pill.removeAttribute("disabled");
+        pill.classList.remove("busy");
+        pill.classList.add("done");
+        pill.replaceChildren(checkIcon(), document.createTextNode(`Posted ${when}`));
+      }
+      toast(root, postedToast(result.room || status.room));
+    } finally {
+      confirming = false;
     }
-    const approved = area.value;
-    pop.close();
-    const sent = (await chrome.runtime.sendMessage({
-      type: "confirm-post",
-      site,
-      path: location.pathname,
-      index: message.index,
-      role: message.role,
-      raw: message.text,
-      approved,
-      externalId: result.externalId,
-      generation,
-    })) as { ok?: boolean; kind?: string; reason?: string };
-    if (sent?.kind === "queued") {
-      paintWaiting(pill);
-      toast(root, waitingToast(result.room || status.room), { icon: "none", action: { label: POST_COPY.cancelPost, onClick: () => void cancelQueued(root, result.externalId ?? "", pill) } });
-      return;
-    }
-    if (sent?.kind === "failed") {
-      const reason = sent.reason === "forbidden" ? "forbidden" : "rejected";
-      const room = result.room || status.room;
-      paintFailed(pill, false);
-      toast(root, reason === "forbidden" ? roomRejected(room) : POST_COPY.tokenRejected, { icon: "none" });
-      openFailed(root, room, result.externalId ?? "", reason);
-      return;
-    }
-    if (sent?.kind === "expired") {
-      paintFailed(pill, true);
-      toast(root, POST_COPY.expiredBody, { icon: "none" });
-      openExpired(root, site, status, message, result.externalId ?? "");
-      return;
-    }
-    if (!sent?.ok) {
-      const again = popover(root, `Post to ${result.room || status.room}`, "below");
-      again.body.append(banner("err", "alert", "Couldn’t post", "Can’t reach ctxlayer. Nothing was sent. Your text is kept."));
-      const kept = document.createElement("textarea");
-      kept.className = "ta";
-      kept.value = approved;
-      again.body.append(kept);
-      again.footer.append(
-        smallButton("Cancel", false, () => again.close()),
-        smallButton("Try again", true, () => {
-          area.value = kept.value;
-          again.close();
-          void confirm();
-        }),
-      );
-      if (pill) restorePill(pill, status);
-      return;
-    }
-    if (pill) {
-      const when = new Date().toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" });
-      pill.removeAttribute("disabled");
-      pill.classList.remove("busy");
-      pill.classList.add("done");
-      pill.replaceChildren(checkIcon(), document.createTextNode(`Posted ${when}`));
-    }
-    toast(root, postedToast(result.room || status.room));
   }
 }
 
@@ -634,7 +641,8 @@ function openExpired(root: ShadowRoot, site: SiteId, status: PageStatus, message
   pop.footer.append(
     smallButton(POST_COPY.close, false, () => {
       pop.close();
-      void cancelQueued(root, key, pill);
+      void chrome.runtime.sendMessage({ type: "cancel-post", key });
+      restorePill(pill, status);
     }),
     smallButton(POST_COPY.postAgain, false, () => {
       pop.close();

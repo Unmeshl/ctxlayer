@@ -43,6 +43,7 @@ let bootGen = 0;
 let activeRoom = "";
 let roomChoices: string[] = [];
 let roomsReachable = true;
+let showingProbe = false;
 
 void boot();
 
@@ -66,12 +67,14 @@ function paint(p: OptionsPayload): void {
   $("token-entry").hidden = saved;
   $("token-saved").hidden = !saved;
   if (saved) $("token-saved-text").textContent = savedTokenLine(p.tokenLast4);
-  if (p.connected && p.checkedAt) {
+  if (!showingProbe) {
     const row = $("conn-result");
     row.replaceChildren();
-    const dot = document.createElement("span");
-    dot.className = "dot";
-    row.append(dot, document.createTextNode(` ${connectedLine(p.agent, p.checkedAt)}`));
+    if (p.connected && p.checkedAt) {
+      const dot = document.createElement("span");
+      dot.className = "dot";
+      row.append(dot, document.createTextNode(` ${connectedLine(p.agent, p.checkedAt)}`));
+    }
   }
   const locked = !p.connected;
   for (const id of ["account-locked", "room-locked", "sites-locked"]) $(id).hidden = !locked;
@@ -297,7 +300,7 @@ function statusLine(on: boolean, check: OptionsPayload["checks"]["claude"]): str
   if (!on) return "Off · extension does nothing on this site";
   if (check === "found") return "Prompt box found · checked just now";
   if (check === "missing") return "Prompt box not found · the page may have changed";
-  return "";
+  return "Prompt box not found · the page may have changed";
 }
 
 function wire(): void {
@@ -453,11 +456,15 @@ async function saveAndTest(): Promise<void> {
   if (!savedToken && validateToken(tokenInput.value).error) return;
   const url = urlInput.value.trim();
   const token = savedToken ? "" : validateToken(tokenInput.value).token;
-  $("conn-blocked").hidden = true;
+  clearConnectionResult();
+  showingProbe = true;
+  const probing = $("conn-result");
+  probing.replaceChildren(Object.assign(document.createElement("span"), { className: "spin" }), document.createTextNode(" Testing…"));
   if (!isDefaultServer(url)) {
     const origin = new URL(url).origin + "/*";
     const granted = await chrome.permissions.request({ origins: [origin] });
     if (!granted) {
+      clearConnectionResult();
       $("conn-blocked").hidden = false;
       return;
     }
@@ -481,12 +488,20 @@ async function saveAndTest(): Promise<void> {
   $<HTMLButtonElement>("token-toggle").disabled = false;
   button.replaceChildren(document.createTextNode("Save and test"));
   refreshSaveButton();
+  clearConnectionResult();
   renderConnectionResult(result);
   if (result.state === "connected") {
+    showingProbe = false;
     tokenInput.value = "";
     flash();
     await boot();
   }
+}
+
+function clearConnectionResult(): void {
+  $("conn-result").replaceChildren();
+  $("conn-blocked").hidden = true;
+  clearFieldError($<HTMLInputElement>("agent-token"), "token-error");
 }
 
 function renderConnectionResult(result: { state?: string; agent?: string; checkedAt?: number; host?: string; status?: number }): void {
