@@ -12,6 +12,12 @@ export interface InsertDraft {
   timeLabel: string;
 }
 
+/** Lines after the first sit two spaces in, so a body cannot forge a column-0 header or marker. */
+export function indentBodyLines(text: string): string {
+  const lines = text.split("\n");
+  return lines.map((line, index) => (index === 0 ? line : `  ${line}`)).join("\n");
+}
+
 export function formatClock(date: Date): string {
   return date.toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" });
 }
@@ -68,8 +74,8 @@ export function formatInsert(input: {
 function render(room: string, timeLabel: string, summary: string, messages: { author: string; when: string; body: string }[]): string {
   const lines = messages
     .filter((m) => m.body)
-    .map((m) => `[${m.author}${m.when ? ` ${m.when}` : ""}] ${m.body}`);
-  return `[Room context · ${room} · ${timeLabel}]\nSummary: ${summary}\nNewest messages:\n${lines.join("\n")}\n[End room context]`;
+    .map((m) => `[${m.author}${m.when ? ` ${m.when}` : ""}] ${indentBodyLines(m.body)}`);
+  return `[Room context · ${room} · ${timeLabel}]\nSummary: ${indentBodyLines(summary)}\nNewest messages:\n${lines.join("\n")}\n[End room context]`;
 }
 
 export function trimPostText(text: string, cap: number): { text: string; over: boolean } {

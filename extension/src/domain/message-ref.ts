@@ -61,6 +61,16 @@ export interface HoldInput {
   siteMessageId?: string | null;
 }
 let pass: WeakMap<Element, MessageRef> | null = null;
+let holderPasses = 0;
+
+/** How many holder passes have run since the last reset. A scan must be one. */
+export function holderPassCount(): number {
+  return holderPasses;
+}
+
+export function resetHolderPassCount(): void {
+  holderPasses = 0;
+}
 
 /** One mutation pass shares one computation. The next pass computes again. */
 export function beginMessagePass(): void {
@@ -198,15 +208,40 @@ export function bindStoredMessage(input: {
  * drops any prefix binding of that job, and only then does a free element
  * take a queued job by prefix.
  */
+function prefixCandidate(item: HoldInput, waiting: StoredMessage[], now: number): StoredMessage | undefined {
+  if (item.siteMessageId?.trim()) return undefined;
+  const current = normalizeMessageText(item.text);
+  const path = conversationIdFromUrl(item.path);
+  let best: StoredMessage | undefined;
+  for (const row of waiting) {
+    if (row.site !== item.site || row.role !== item.role) continue;
+    if (conversationIdFromUrl(row.path) !== path) continue;
+    if (!row.at || now - row.at > PREFIX_BIND_MS || now < row.at) continue;
+    if (jobHeldByOther(row.messageKey, item.element)) continue;
+    const prior = normalizeMessageText(row.text);
+    if (!prefixAtWordBoundary(current, prior)) continue;
+    if (!best || row.at > best.at) best = row;
+  }
+  return best;
+}
+
 export function holdMessages(items: HoldInput[], stored: StoredMessage[], now = Date.now()): void {
+  holderPasses += 1;
+  const byKey = new Map<string, StoredMessage>();
+  const waiting: StoredMessage[] = [];
+  for (const row of stored) {
+    if (!byKey.has(row.messageKey)) byKey.set(row.messageKey, row);
+    if (row.status === "waiting") waiting.push(row);
+  }
   for (const item of items) {
-    if (!stored.some((row) => row.messageKey === item.contentKey)) continue;
+    if (!byKey.has(item.contentKey)) continue;
     rememberJob(item.element, item.contentKey);
     releasePrefixHolders(item.contentKey);
   }
   for (const item of items) {
-    if (stored.some((row) => row.messageKey === item.contentKey)) continue;
-    bindStoredMessage({ ...item, now, stored });
+    if (byKey.has(item.contentKey)) continue;
+    const best = prefixCandidate(item, waiting, now);
+    if (best) rememberJob(item.element, best.messageKey);
   }
 }
 

@@ -193,7 +193,18 @@ async function mount(site: SiteId, selectors: SiteSelectors, status: PageStatus,
   if (peers[0]) {
     await messageRef(peers[0].element, { site, url: location.href, siteMessageId: peers[0].siteMessageId ?? null, text: peers[0].text, role: peers[0].role, peers });
   }
-  const rows = await Promise.all(messages.map(async (message) => {
+  const path = conversationIdFromUrl(location.href);
+  const stored = storedMessages(site, status);
+  holdMessages(
+    peers.flatMap((peer) => {
+      const contentKey = readMessageRef(peer.element)?.key;
+      if (!contentKey) return [];
+      return [{ element: peer.element, contentKey, site, path, role: peer.role || "", text: peer.text, siteMessageId: peer.siteMessageId }];
+    }),
+    stored,
+  );
+  const jobByKey = new Map(stored.map((item) => [item.messageKey, item.jobId]));
+  const rows = messages.map((message) => {
     const key = pillKey(message);
     const track = nextPillTrack(textSeen.get(key), message.text, now);
     textSeen.set(key, track);
@@ -201,9 +212,11 @@ async function mount(site: SiteId, selectors: SiteSelectors, status: PageStatus,
     const last = message.block === lastAssistant?.block;
     const ready = postPillReady(track, now, streaming, last);
     if (!ready) waitMs = Math.max(waitMs, Math.max(POST_STABLE_MS - (now - track.changedAt), 0));
-    const resolved = await resolveBlockKey(site, status, message.block, message.siteId, message.text, message.role, peers);
-    return { message, messageKey: resolved.messageKey, jobId: resolved.jobId, pillKey: key, ready };
-  }));
+    const contentKey = readMessageRef(message.block)?.key ?? "";
+    const messageKey = resolveMessageKey(message.block, contentKey, liveMessageKeys);
+    if (messageKey !== contentKey) liveMessageKeys.add(messageKey);
+    return { message, messageKey, jobId: jobByKey.get(messageKey) ?? "", pillKey: key, ready };
+  });
   endMessagePass();
   if (generation !== mountGeneration || epoch !== statusEpoch) return;
   window.clearTimeout(pillWait);
@@ -842,10 +855,15 @@ function openWaiting(root: ShadowRoot, room: string, block: Element, queuedAt: n
   const pop = popover(root, POST_COPY.waitingTitle, "below");
   pop.body.append(hint(waitingBody(room, formatClock(new Date(queuedAt)))));
   const pill = root.querySelector(".pbtn");
+  const openedKey = currentKey(block);
   pop.footer.append(
     smallButton(POST_COPY.cancelPost, false, () => {
       pop.close();
-      void cancelQueued(root, currentKey(block), pill, room);
+      if (currentKey(block) !== openedKey) {
+        void refreshPill();
+        return;
+      }
+      void cancelQueued(root, openedKey, pill, room);
     }),
     smallButton(POST_COPY.keepWaiting, true, () => pop.close()),
   );
