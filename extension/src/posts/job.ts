@@ -4,7 +4,7 @@ import type { LayerScope, RawPointer } from "../shared/types";
 
 export type PostPhase = "save" | "pointer" | "ingest";
 export type PostStatus = "waiting" | "failed" | "expired";
-export type FailReason = "" | "rejected" | "forbidden";
+export type FailReason = "" | "rejected" | "forbidden" | "conflict";
 
 /** One post the user already approved. Cleared only after ingest returns 200. */
 export interface PostJob {
@@ -54,7 +54,7 @@ export function postExpired(job: PostJob, now: number): boolean {
 export function classifyPostFailure(error: unknown): "retry" | FailReason {
   if (error instanceof HttpError && error.status === 401) return "rejected";
   if (error instanceof HttpError && error.status === 403) return "forbidden";
-  if (error instanceof HttpError && error.status === 409) return "rejected";
+  if (error instanceof HttpError && error.status === 409) return "conflict";
   return "retry";
 }
 

@@ -5,13 +5,6 @@ export class HttpError extends Error {
   }
 }
 
-/** A 409 on this job's own save id. The stored row's local_id lets the job continue. */
-export function localIdFromSaveConflict(error: unknown): number | null {
-  if (!(error instanceof HttpError) || error.status !== 409 || !error.body || typeof error.body !== "object") return null;
-  const details = (error.body as { error?: { details?: { local_id?: unknown } } }).error?.details;
-  return typeof details?.local_id === "number" ? details.local_id : null;
-}
-
 export function isRetryable(error: unknown): boolean {
   if (error instanceof HttpError) {
     return error.status === 0 || error.status === 408 || error.status === 429 || error.status >= 500;

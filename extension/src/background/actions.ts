@@ -5,7 +5,7 @@ import { dropJob, enqueue, finish, liveJob, messageKeyOf, recordOf, withQueue, t
 import type { RawStore, SaveInput } from "../raw/client";
 import { POST_CAP } from "../shared/settings";
 import type { Settings } from "../shared/types";
-import { HttpError, localIdFromSaveConflict } from "../shared/errors";
+import { HttpError } from "../shared/errors";
 import { TrimmedExtractiveSummarizer } from "../summary/summarizer";
 
 export interface InsertPreview {
@@ -207,17 +207,9 @@ function postDeps(
         scope: job.scope || settings.scope,
         layer_id: job.layerId || settings.layerId,
       };
-      try {
-        const saved = await deps.raw.saveNow(save);
-        if (saved.localId == null) throw new HttpError(0);
-        return { localId: saved.localId, layerId: saved.layerId || save.layer_id, scope: saved.scope || save.scope };
-      } catch (error) {
-        const localId = localIdFromSaveConflict(error);
-        if (localId != null && job.localId != null && localId === job.localId) {
-          return { localId, layerId: job.layerId || settings.layerId, scope: job.scope || settings.scope };
-        }
-        throw error;
-      }
+      const saved = await deps.raw.saveNow(save);
+      if (saved.localId == null) throw new HttpError(0);
+      return { localId: saved.localId, layerId: saved.layerId || save.layer_id, scope: saved.scope || save.scope };
     },
     pointer: (job: PostJob) => deps.raw.makePointer(job.thread, job.layerId, job.localId ?? 0, job.localId ?? 0),
     ingest: async (job: PostJob) => {

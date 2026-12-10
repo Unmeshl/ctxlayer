@@ -5,7 +5,8 @@ import { cancelQueuedJob, flushPostJobs, sendApprovedPost, settleReportedPost } 
 import { probeServer } from "../src/domain/connection";
 import { postSurface } from "../src/posts/job";
 import { stableMessageKey } from "../src/domain/external-id";
-import { messageRef, readMessageRef, rekeyMessageRefs, resetMessageRefCounts } from "../src/domain/message-ref";
+import { messageRef, readMessageRef, rekeyMessageRefs, resetMessageRefCounts, type MessagePeer } from "../src/domain/message-ref";
+import { POST_STABLE_MS, nextPillTrack, postPillReady, previewWentStale } from "../src/domain/post-ready";
 import { messageSurface, PostStore } from "../src/posts/store";
 import { RawStore } from "../src/raw/client";
 import { RawQueue } from "../src/raw/queue";
@@ -801,6 +802,134 @@ describe("extension client against real http_server.py and mockctx", () => {
     expect((await cancelQueuedJob(rekeyPosts, toastKey)).kind).toBe("canceled");
     expect(await rekeyPosts.waiting()).toEqual([]);
     expect(ingestCount(await (await fetch(`${control}/seen`)).json()) - before).toBe(2);
+  });
+
+  it("reclaims an id-less key when the site renders the message again", async () => {
+    resetMessageRefCounts();
+    const url = "https://claude.ai/chat/11111111-2222-4333-8444-555555555555";
+    const live = new Set<Element>();
+    const make = (text: string): Element => {
+      const element = { get isConnected() { return live.has(element); } } as Element;
+      live.add(element);
+      return element;
+    };
+    const drop = (element: Element) => {
+      live.delete(element);
+    };
+    const see = (element: Element, text: string, peers: MessagePeer[]) =>
+      messageRef(element, { site: "claude", url, siteMessageId: null, text, peers });
+    let up = false;
+    const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (!up && (String(input).includes("/ingest") || String(input).includes("/v1/save"))) throw new Error("down");
+      return fetch(input, init);
+    }) as typeof fetch;
+    const rawStore = new RawStore({ base, token, fetchImpl, queue: new RawQueue(indexedDB, () => Date.now(), "rerender-raw") });
+    const api = new CtxApi({ base, token, fetchImpl, sleep: async () => undefined, attempts: 1 });
+    const settings = { ...DEFAULT_SETTINGS, credential: token, serverUrl: base, thread: "rerender-room", layerId: "", scope: "" as const };
+    const post = (posts: PostStore, messageKey: string, raw: string) =>
+      sendApprovedPost(settings, { raw, approved: `${raw} summary`, role: "assistant", extId: "x", externalId: messageKey, messageKey, site: "claude", path: "/chat/11111111-2222-4333-8444-555555555555", index: 0 }, { api, raw: rawStore, posts });
+
+    up = true;
+    const first = make("Hello");
+    const firstRef = await see(first, "Hello", [{ element: first, text: "Hello" }]);
+    const posted = new PostStore("rerender-posted");
+    const beforePosted = ingestCount(await (await fetch(`${control}/seen`)).json());
+    expect((await post(posted, firstRef.key, "Hello")).kind).toBe("posted");
+    drop(first);
+    const again = make("Hello");
+    const againRef = await see(again, "Hello", [{ element: again, text: "Hello" }]);
+    expect(againRef.key).toBe(firstRef.key);
+    expect((await post(posted, againRef.key, "Hello")).kind).toBe("posted");
+    expect(ingestCount(await (await fetch(`${control}/seen`)).json()) - beforePosted).toBe(1);
+
+    up = false;
+    const queuedEl = make("Queued");
+    const queuedRef = await see(queuedEl, "Queued", [{ element: queuedEl, text: "Queued" }]);
+    const queued = new PostStore("rerender-queued");
+    expect((await post(queued, queuedRef.key, "Queued")).kind).toBe("queued");
+    drop(queuedEl);
+    const queuedNext = make("Queued");
+    const queuedNextRef = await see(queuedNext, "Queued", [{ element: queuedNext, text: "Queued" }]);
+    expect(queuedNextRef.key).toBe(queuedRef.key);
+    expect((await post(queued, queuedNextRef.key, "Queued")).kind).toBe("queued");
+    expect(await queued.waiting()).toHaveLength(1);
+    up = true;
+    const beforeQueued = ingestCount(await (await fetch(`${control}/seen`)).json());
+    const flushed = await flushPostJobs(settings, { api, raw: rawStore, posts: queued, now: Date.now() + 31_000 });
+    expect(flushed.sent).toHaveLength(1);
+    expect(ingestCount(await (await fetch(`${control}/seen`)).json()) - beforeQueued).toBe(1);
+
+    up = true;
+    const left = make("OK");
+    const right = make("OK");
+    const pair = [{ element: left, text: "OK" }, { element: right, text: "OK" }];
+    const leftRef = await see(left, "OK", pair);
+    const rightRef = await see(right, "OK", pair);
+    expect(leftRef.key).not.toBe(rightRef.key);
+    drop(left);
+    drop(right);
+    const left2 = make("OK");
+    const right2 = make("OK");
+    const pair2 = [{ element: left2, text: "OK" }, { element: right2, text: "OK" }];
+    expect((await see(left2, "OK", pair2)).key).toBe(leftRef.key);
+    expect((await see(right2, "OK", pair2)).key).toBe(rightRef.key);
+    const both = new PostStore("rerender-pair");
+    const beforeBoth = ingestCount(await (await fetch(`${control}/seen`)).json());
+    expect((await post(both, leftRef.key, "OK")).kind).toBe("posted");
+    expect((await post(both, rightRef.key, "OK")).kind).toBe("posted");
+    expect(ingestCount(await (await fetch(`${control}/seen`)).json()) - beforeBoth).toBe(2);
+    const above = make("OK");
+    const aboveRef = await see(above, "OK", [{ element: above, text: "OK" }, { element: left2, text: "OK" }, { element: right2, text: "OK" }]);
+    expect(aboveRef.key).not.toBe(leftRef.key);
+    expect(aboveRef.key).not.toBe(rightRef.key);
+    expect(readMessageRef(left2)?.key).toBe(leftRef.key);
+    expect(readMessageRef(right2)?.key).toBe(rightRef.key);
+
+    up = false;
+    const waitingEl = make("Hold");
+    const waitingRef = await see(waitingEl, "Hold", [{ element: waitingEl, text: "Hold" }]);
+    const waitingPosts = new PostStore("rerender-cancel");
+    const beforeCancel = ingestCount(await (await fetch(`${control}/seen`)).json());
+    expect((await post(waitingPosts, waitingRef.key, "Hold")).kind).toBe("queued");
+    drop(waitingEl);
+    const waitingNext = make("Hold");
+    const waitingNextRef = await see(waitingNext, "Hold", [{ element: waitingNext, text: "Hold" }]);
+    expect(waitingNextRef.key).toBe(waitingRef.key);
+    expect((await cancelQueuedJob(waitingPosts, waitingNextRef.key)).kind).toBe("canceled");
+    expect(await waitingPosts.waiting()).toEqual([]);
+    expect(ingestCount(await (await fetch(`${control}/seen`)).json()) - beforeCancel).toBe(0);
+
+    up = true;
+    const away = make("Back");
+    const awayRef = await see(away, "Back", [{ element: away, text: "Back" }]);
+    const awayPosts = new PostStore("rerender-away");
+    const beforeAway = ingestCount(await (await fetch(`${control}/seen`)).json());
+    expect((await post(awayPosts, awayRef.key, "Back")).kind).toBe("posted");
+    drop(away);
+    const returned = make("Back");
+    const returnedRef = await see(returned, "Back", [{ element: returned, text: "Back" }]);
+    expect(returnedRef.key).toBe(awayRef.key);
+    expect((await post(awayPosts, returnedRef.key, "Back")).kind).toBe("posted");
+    expect(ingestCount(await (await fetch(`${control}/seen`)).json()) - beforeAway).toBe(1);
+
+    const stream = make("QA partial");
+    const partial = await see(stream, "QA partial", [{ element: stream, text: "QA partial" }]);
+    const grown = await see(stream, "QA partial PLUS FINAL", [{ element: stream, text: "QA partial PLUS FINAL" }]);
+    expect(grown.key).toBe(partial.key);
+    const firstSight = nextPillTrack(undefined, "QA partial", 0);
+    expect(postPillReady(firstSight, 0, false, true)).toBe(false);
+    const edited = nextPillTrack(firstSight, "QA partial PLUS FINAL", 200);
+    expect(postPillReady(edited, 200, false, true)).toBe(false);
+    expect(postPillReady(edited, 200 + POST_STABLE_MS, false, true)).toBe(true);
+    expect(previewWentStale("QA partial", "QA partial PLUS FINAL")).toBe(true);
+    const streamPosts = new PostStore("stream-final");
+    const beforeStream = ingestCount(await (await fetch(`${control}/seen`)).json());
+    expect((await post(streamPosts, grown.key, "QA partial PLUS FINAL")).kind).toBe("posted");
+    expect(await streamPosts.list()).toHaveLength(0);
+    const seen = (await (await fetch(`${control}/seen`)).json()) as { bodies?: { path: string; body: Record<string, unknown> }[] };
+    const ingests = (seen.bodies ?? []).filter((row) => row.path === "/ingest").map((row) => JSON.stringify(row.body));
+    expect(ingests.some((body) => body.includes("QA partial PLUS FINAL"))).toBe(true);
+    expect(ingestCount(await (await fetch(`${control}/seen`)).json()) - beforeStream).toBe(1);
   });
 
   it("treats a trailing newline and a shifted position as the same message", async () => {

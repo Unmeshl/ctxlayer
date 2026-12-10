@@ -4,7 +4,7 @@ import { findComposer, findComposerBox, insertAtCaret, messageIsStreaming, messa
 import { pillStyle, placeComposerPill, popoverPlacement, themeFromBackground, type Box } from "../domain/anchor";
 import { conversationIdFromUrl, isNewChatPath, shouldAutoPreview } from "../domain/external-id";
 import { messageRef, readMessageRef, rekeyMessageRefs } from "../domain/message-ref";
-import { MOUNT_DEBOUNCE_MS, POST_STABLE_MS, nextPillTrack, postPillReady, type PillTrack } from "../domain/post-ready";
+import { MOUNT_DEBOUNCE_MS, POST_STABLE_MS, nextPillTrack, postPillReady, previewWentStale, type PillTrack } from "../domain/post-ready";
 import type { InsertDraft } from "../domain/format";
 import { POST_COPY, batchPostedToast, postedToast, roomRejected, waitingBody, waitingToast } from "../domain/post-copy";
 import { formatClock } from "../domain/format";
@@ -168,17 +168,19 @@ async function mount(site: SiteId, selectors: SiteSelectors, status: PageStatus,
   const messages = readMessages(document, selectors);
   const now = Date.now();
   let waitMs = 0;
-  const rows = [];
-  for (const message of messages) {
+  const lastAssistant = [...messages].reverse().find((message) => message.role === "assistant");
+  const peers = messages.map((message) => ({ element: message.block, text: message.text }));
+  const rows = await Promise.all(messages.map(async (message) => {
     const key = pillKey(message);
     const track = nextPillTrack(textSeen.get(key), message.text, now);
     textSeen.set(key, track);
     const streaming = messageIsStreaming(message.block, document, selectors);
-    const ready = postPillReady(track, now, streaming);
-    if (!ready) waitMs = Math.max(waitMs, streaming ? POST_STABLE_MS : Math.max(POST_STABLE_MS - (now - track.changedAt), 0));
-    const ref = await messageRef(message.block, { site, url: location.href, siteMessageId: message.siteId, text: message.text });
-    rows.push({ message, messageKey: ref.key, pillKey: key, ready });
-  }
+    const last = message.block === lastAssistant?.block;
+    const ready = postPillReady(track, now, streaming, last);
+    if (!ready) waitMs = Math.max(waitMs, Math.max(POST_STABLE_MS - (now - track.changedAt), 0));
+    const ref = await messageRef(message.block, { site, url: location.href, siteMessageId: message.siteId, text: message.text, peers });
+    return { message, messageKey: ref.key, pillKey: key, ready };
+  }));
   if (generation !== mountGeneration) return;
   window.clearTimeout(pillWait);
   if (waitMs > 0) pillWait = window.setTimeout(() => requestMount(), waitMs);
@@ -360,8 +362,10 @@ function currentKey(block: Element): string {
 
 async function openPost(root: ShadowRoot, site: SiteId, status: PageStatus, selectors: SiteSelectors, message: ChatMessage, generation: number): Promise<void> {
   const opened = currentMessage(selectors, message);
-  const ref = await messageRef(opened.block, { site, url: location.href, siteMessageId: opened.siteId, text: opened.text });
+  const peers = readMessages(document, selectors).map((item) => ({ element: item.block, text: item.text }));
+  const ref = await messageRef(opened.block, { site, url: location.href, siteMessageId: opened.siteId, text: opened.text, peers });
   const messageKey = ref.key;
+  const previewedText = opened.text;
   const result = (await chrome.runtime.sendMessage({
     type: "preview-post",
     messageKey,
@@ -380,14 +384,14 @@ async function openPost(root: ShadowRoot, site: SiteId, status: PageStatus, sele
     room?: string;
     already?: { at: number } | null;
     queuedAt?: number | null;
-    failReason?: "" | "rejected" | "forbidden";
+    failReason?: "" | "rejected" | "forbidden" | "conflict";
   };
   if (result.state === "queued") {
     openWaiting(root, result.room || status.room, opened.block, result.queuedAt ?? Date.now());
     return;
   }
   if (result.state === "failed") {
-    openFailed(root, result.room || status.room, opened.block, result.failReason || "rejected");
+    openFailed(root, result.room || status.room, opened.block, result.failReason === "forbidden" || result.failReason === "conflict" ? result.failReason : "rejected");
     return;
   }
   if (result.state === "expired") {
@@ -469,6 +473,11 @@ async function openPost(root: ShadowRoot, site: SiteId, status: PageStatus, sele
       const approved = area.value;
       pop.close();
       const fresh = currentMessage(selectors, message);
+      if (previewWentStale(previewedText, fresh.text)) {
+        confirming = false;
+        void openPost(root, site, status, selectors, fresh, generation);
+        return;
+      }
       const confirmKey = currentKey(fresh.block);
       const sent = (await chrome.runtime.sendMessage({
         type: "confirm-post",
@@ -496,10 +505,11 @@ async function openPost(root: ShadowRoot, site: SiteId, status: PageStatus, sele
         return;
       }
       if (sent?.kind === "failed") {
-        const reason = sent.reason === "forbidden" ? "forbidden" : "rejected";
+        const reason = sent.reason === "forbidden" ? "forbidden" : sent.reason === "conflict" ? "conflict" : "rejected";
         const room = result.room || status.room;
         paintFailed(pill, false);
-        toast(root, reason === "forbidden" ? roomRejected(room) : POST_COPY.tokenRejected, { icon: "none" });
+        if (reason === "forbidden") toast(root, roomRejected(room), { icon: "none" });
+        else if (reason === "rejected") toast(root, POST_COPY.tokenRejected, { icon: "none" });
         openFailed(root, room, fresh.block, reason);
         void refreshPill();
         return;
@@ -755,9 +765,10 @@ function openWaiting(root: ShadowRoot, room: string, block: Element, queuedAt: n
   );
 }
 
-function openFailed(root: ShadowRoot, room: string, block: Element, reason: "rejected" | "forbidden"): void {
+function openFailed(root: ShadowRoot, room: string, block: Element, reason: "rejected" | "forbidden" | "conflict"): void {
   const pop = popover(root, POST_COPY.failedPill, "below");
-  pop.body.append(hint(reason === "forbidden" ? roomRejected(room) : POST_COPY.tokenRejected));
+  const why = reason === "forbidden" ? roomRejected(room) : reason === "conflict" ? POST_COPY.failedPill : POST_COPY.tokenRejected;
+  pop.body.append(hint(why));
   const pill = root.querySelector(".pbtn");
   pop.footer.append(
     smallButton(POST_COPY.cancelPost, false, () => {

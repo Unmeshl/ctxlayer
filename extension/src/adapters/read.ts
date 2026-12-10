@@ -35,13 +35,22 @@ export function queryAll(root: ParentNode, selectors: string[]): Element[] {
   return out;
 }
 
+function documentBefore(a: Element, b: Element): number {
+  if (a === b) return 0;
+  const pos = a.compareDocumentPosition(b);
+  if (pos & Node.DOCUMENT_POSITION_FOLLOWING) return -1;
+  if (pos & Node.DOCUMENT_POSITION_PRECEDING) return 1;
+  return 0;
+}
+
 export function readMessages(doc: Document, selectors: SiteSelectors): ChatMessage[] {
   const users = queryAll(doc, selectors.userMessage).map((el) => toMessage(el, "user", selectors));
   const assistants = queryAll(doc, selectors.assistantMessage).map((el) => toMessage(el, "assistant", selectors));
-  return [...users, ...assistants]
-    .filter((m) => m.text)
-    .sort((a, b) => a.order - b.order)
-    .map((m, index) => ({ ...m, index }));
+  const raw = [...users, ...assistants].filter((message) => message.text);
+  const outer = raw.filter((message) => !raw.some((other) => other.block !== message.block && other.block.contains(message.block)));
+  return outer
+    .sort((a, b) => documentBefore(a.block, b.block))
+    .map((message, index) => ({ ...message, index, order: index }));
 }
 
 export function latestTurns(doc: Document, selectors: SiteSelectors): { user: Turn | null; assistant: Turn | null; turns: Turn[] } {
@@ -173,7 +182,7 @@ function toMessage(el: Element, role: ChatMessage["role"], selectors: SiteSelect
     role,
     text,
     index: 0,
-    order: elementOrder(block),
+    order: 0,
     block,
     actionRow: isHtml(row) ? row : null,
     siteId: siteMessageId(block, selectors),
@@ -209,12 +218,6 @@ function messageText(block: HTMLElement, selectors: SiteSelectors): string {
     clone.querySelectorAll("[data-ctxlayer-host]").forEach((node) => node.remove());
   }
   return (clone.textContent ?? "").replace(/\s+/g, " ").trim();
-}
-
-function elementOrder(el: Element): number {
-  const all = el.ownerDocument.getElementsByTagName("*");
-  for (let i = 0; i < all.length; i++) if (all[i] === el) return i;
-  return 0;
 }
 
 function fnv(text: string): string {

@@ -19,11 +19,20 @@ export function nextPillTrack(prior: PillTrack | undefined, text: string, now: n
   return prior;
 }
 
-/** A streaming indicator hides the pill. A settled message is ready immediately. */
-export function postPillReady(track: PillTrack, now: number, streaming: boolean): boolean {
-  void now;
+/**
+ * A streaming indicator hides the pill. The last assistant waits until its text
+ * has sat still for 1.5s, including from the first time it was seen.
+ * Every older message is ready as soon as it is not mid-edit.
+ */
+export function postPillReady(track: PillTrack, now: number, streaming: boolean, lastAssistant = false): boolean {
   if (streaming) return false;
+  if (lastAssistant) return now - track.changedAt >= POST_STABLE_MS;
   return !track.changing;
+}
+
+/** The source message changed after the preview opened, so the preview has to be built again. */
+export function previewWentStale(previewed: string, current: string): boolean {
+  return previewed !== current;
 }
 
 /** How soon a settled thread can show its pills: the mount debounce alone. */

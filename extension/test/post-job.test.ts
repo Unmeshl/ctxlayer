@@ -131,8 +131,9 @@ describe("queued post job", () => {
       },
     );
     expect(foreign.kind).toBe("failed");
+    expect(foreign.kind === "failed" && foreign.reason).toBe("conflict");
     expect(ingests).toBe(0);
-    expect((await foreignPosts.list()).some((item) => item.status === "failed")).toBe(true);
+    expect((await foreignPosts.list()).some((item) => item.status === "failed" && item.failReason === "conflict")).toBe(true);
     expect(await foreignPosts.waiting()).toEqual([]);
 
     const ownPosts = new PostStore("own-409");
@@ -143,12 +144,13 @@ describe("queued post job", () => {
         saveNow: async () => {
           throw new HttpError(409, { error: { code: "ext_id_conflict", message: "exists", details: { local_id: 42 } } });
         },
-        makePointer: async (_thread: string, _layer: string, from: number) => ({ ...pointer, msg_id_from: from, msg_id_to: from }),
+        makePointer: async () => pointer,
       },
       posts: ownPosts,
     });
-    expect(own.sent).toHaveLength(1);
-    expect(ingests).toBe(1);
+    expect(own.sent).toHaveLength(0);
+    expect(own.failed?.failReason).toBe("conflict");
+    expect(ingests).toBe(0);
 
     const posts = new PostStore("stuck-queue");
     const raw = {
@@ -170,7 +172,7 @@ describe("queued post job", () => {
       { api, raw, posts },
     );
     expect(next.kind).toBe("posted");
-    expect(ingests).toBe(2);
+    expect(ingests).toBe(1);
     const waiting = await posts.waiting();
     expect(waiting.map((item) => item.messageKey)).toEqual(["claude\u001fmsg-stuck"]);
     expect(waiting[0]?.nextAttemptAt ?? 0).toBeGreaterThan(Date.now());
@@ -180,6 +182,8 @@ describe("queued post job", () => {
     expect(waitingToast("studio-chat")).toBe("Not posted yet. Can’t reach ctxlayer. It will post to studio-chat when the connection is back.");
     expect(POST_COPY.waitingPill).toBe("◷ Waiting to post");
     expect(POST_COPY.canceledToast).toBe("Canceled. Nothing was posted.");
+    expect(POST_COPY.failedPill).toBe("! Not posted");
+    expect(POST_COPY.failedPill).not.toBe(POST_COPY.tokenRejected);
     expect(waitingPopupLine(2)).toBe("2 waiting to post · will send when ctxlayer is back");
     const popup = renderPopup({
       kind: "default",

@@ -7,20 +7,34 @@ export interface MessageRef {
   occurrence: number;
 }
 
-const refs = new WeakMap<Element, MessageRef>();
-const counts = new Map<string, number>();
+export interface MessagePeer {
+  element: Element;
+  text: string;
+}
 
-function countId(site: string, path: string, text: string): string {
+const refs = new WeakMap<Element, MessageRef>();
+/** site + path + normalized text → occurrence → the element that holds it. */
+const held = new Map<string, Map<number, Element>>();
+
+function groupId(site: string, path: string, text: string): string {
   return [site, path, normalizeMessageText(text)].join("\u001f");
 }
 
+function stillHeld(slots: Map<number, Element>, occurrence: number, block: Element): boolean {
+  const owner = slots.get(occurrence);
+  if (!owner || owner === block) return false;
+  return owner.isConnected !== false;
+}
+
 /**
- * The only place a message key is built. The first call for an element freezes
- * the occurrence. Later calls, including after the text grows, return that same ref.
+ * The only place a message key is built. An id-less element takes its rank among
+ * the connected copies of the same text, or the lowest rank no connected element
+ * still holds. A later identical message cannot take a key a connected element has.
+ * The same element keeps its key when its text grows.
  */
 export async function messageRef(
   block: Element,
-  input: { site: string; url: string; siteMessageId: string | null; text: string },
+  input: { site: string; url: string; siteMessageId: string | null; text: string; peers?: MessagePeer[] },
 ): Promise<MessageRef> {
   const existing = refs.get(block);
   if (existing) return existing;
@@ -28,9 +42,22 @@ export async function messageRef(
   const siteId = input.siteMessageId?.trim() || null;
   let occurrence = 0;
   if (!siteId) {
-    const id = countId(input.site, path, input.text);
-    occurrence = counts.get(id) ?? 0;
-    counts.set(id, occurrence + 1);
+    const id = groupId(input.site, path, input.text);
+    const slots = held.get(id) ?? new Map<number, Element>();
+    held.set(id, slots);
+    let rank = 0;
+    for (const peer of input.peers ?? []) {
+      if (peer.element === block) break;
+      if (peer.element.isConnected === false) continue;
+      if (normalizeMessageText(peer.text) !== normalizeMessageText(input.text)) continue;
+      rank += 1;
+    }
+    occurrence = rank;
+    if (stillHeld(slots, occurrence, block)) {
+      occurrence = 0;
+      while (stillHeld(slots, occurrence, block)) occurrence += 1;
+    }
+    slots.set(occurrence, block);
   }
   const key = await stableMessageKey({
     site: input.site,
@@ -64,22 +91,26 @@ export function rekeyMessageRefs(
     ref.key = parts.join("\u001f");
     moved += 1;
   }
-  const renamed: [string, number][] = [];
-  for (const [id, count] of counts) {
+  const renamed: [string, Map<number, Element>][] = [];
+  for (const [id, slots] of held) {
     const parts = id.split("\u001f");
-    if (parts[0] === input.site && parts[1] === input.fromPath) renamed.push([id, count]);
+    if (parts[0] === input.site && parts[1] === input.fromPath) renamed.push([id, slots]);
   }
-  for (const [id, count] of renamed) {
-    counts.delete(id);
+  for (const [id, slots] of renamed) {
+    held.delete(id);
     const parts = id.split("\u001f");
     parts[1] = input.toPath;
     const next = parts.join("\u001f");
-    counts.set(next, Math.max(counts.get(next) ?? 0, count));
+    const dest = held.get(next) ?? new Map<number, Element>();
+    for (const [occurrence, element] of slots) {
+      if (!dest.has(occurrence)) dest.set(occurrence, element);
+    }
+    held.set(next, dest);
   }
   return moved;
 }
 
 /** Test isolation. Does not drop refs already stored on elements. */
 export function resetMessageRefCounts(): void {
-  counts.clear();
+  held.clear();
 }
