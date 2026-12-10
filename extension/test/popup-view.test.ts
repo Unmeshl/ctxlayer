@@ -30,6 +30,12 @@ describe("popup copy", () => {
       lastConnectedLabel: "",
     });
     expect(empty.querySelector("#primary")?.textContent).toBe("Choose a room");
+    const options = [...empty.querySelectorAll("#room option")].map((option) => option.textContent);
+    expect(options.at(-1)).toBe("Other room…");
+    expect(options.filter((label) => label === "product-room")).toHaveLength(1);
+    const bare = renderPopup({ kind: "empty", room: "", rooms: [], agent: "", host: "", updatedLabel: "", lastConnectedLabel: "" });
+    expect(bare.textContent).not.toContain("product-room");
+    expect([...bare.querySelectorAll("#room option")].map((option) => option.textContent)).toEqual(["Choose a room", "Other room…"]);
     expect(empty.textContent).toContain("Nothing is posted unless you choose.");
     expect(empty.textContent).toContain("Updated 12:04 PM");
 

@@ -58,14 +58,21 @@ describe("extension client against real http_server.py and mockctx", () => {
     child?.kill();
   });
 
-  it("connects on has-new and reads the agent, with no layer when the server reports none", async () => {
+  it("connects on has-new and keeps the mapped home layer", async () => {
     const ok = await probeServer({ url: base, token, room: "studio-chat", now: Date.UTC(2026, 11, 10, 17, 4) });
     expect(ok.state).toBe("connected");
     if (ok.state === "connected") {
       expect(ok.agent).toBe("forge");
-      expect(ok.layerId).toBe("");
-      expect(ok.scope).toBe("");
+      expect(ok.layerId).toBe("user:forge");
+      expect(ok.scope).toBe("personal");
       expect(JSON.stringify(ok)).not.toContain(token);
+    }
+    const unmapped = await probeServer({ url: base, token: ghost, room: "studio-chat" });
+    expect(unmapped.state).toBe("connected");
+    if (unmapped.state === "connected") {
+      expect(unmapped.agent).toBe("ghost");
+      expect(unmapped.layerId).toBe("");
+      expect(unmapped.scope).toBe("");
     }
   });
 
@@ -91,7 +98,7 @@ describe("extension client against real http_server.py and mockctx", () => {
     expect(slice.messages[0]).toMatchObject({ id: 6, author: "claude", body: "hi" });
   });
 
-  it("omits layer_id when none was reported, and the real server does not invent one", async () => {
+  it("saves with layer_id omitted and the server fills the home layer", async () => {
     let status = 0;
     let sent = "";
     const store = new RawStore({
@@ -106,23 +113,26 @@ describe("extension client against real http_server.py and mockctx", () => {
       },
     });
     const saved = await store.save({
-      thread: "studio-chat",
+      thread: "home-room",
       author: "ada",
       body: "raw stays local",
       ext_id: "omit-1",
       scope: "",
       layer_id: "",
     });
-    expect(status).toBe(400);
+    expect(status).toBe(200);
     expect(JSON.parse(sent)).not.toHaveProperty("layer_id");
+    expect(JSON.parse(sent)).not.toHaveProperty("scope");
     expect(sent).not.toContain("web");
-    expect(saved.queued).toBe(true);
-    expect(saved.localId).toBeNull();
+    expect(saved.queued).toBe(false);
+    expect(saved.localId).toBe(1);
+    expect(saved.layerId).toBe("user:forge");
+    expect(saved.scope).toBe("personal");
   });
 
   it("posts the summary plus pointer on the reported layer, and rooms stay local", async () => {
     const before = new CtxApi({ base, token, sleep: async () => undefined, attempts: 1 });
-    expect(await before.rooms()).toEqual([]);
+    expect(await before.rooms()).toEqual(["home-room"]);
     await act({ action: "report-layer", on: true });
     const probe = await probeServer({ url: base, token, room: "studio-chat" });
     expect(probe.state).toBe("connected");
@@ -141,7 +151,7 @@ describe("extension client against real http_server.py and mockctx", () => {
       layer_id: probe.layerId,
     });
     expect(saved.queued).toBe(false);
-    expect(saved.localId).toBe(1);
+    expect(saved.localId).toBe(2);
     expect(saved.layerId).toBe("user:forge");
     expect(saved.scope).toBe("personal");
     const again = await store.save({
@@ -178,7 +188,7 @@ describe("extension client against real http_server.py and mockctx", () => {
     expect(String(body.body)).toContain("via extension");
     expect(String(body.body)).toContain(pointer.sha256);
     expect(String(body.body)).not.toContain(raw);
-    expect(await api.rooms()).toEqual(["studio-chat"]);
+    expect(await api.rooms()).toEqual(["home-room", "studio-chat"]);
     await expect(new CtxApi({ base, token: ghost, sleep: async () => undefined, attempts: 1 }).rooms()).rejects.toThrow("403");
   });
 

@@ -82,21 +82,20 @@
       <h2>Room</h2>
       <p class="help" id="room-locked" hidden>Connect to ctxlayer first.</p>
       <fieldset class="card-fields" id="room-fields">
-      <div id="room-signed-out"><p class="help">Sign in to choose a room.</p></div>
-      <div id="room-loading" hidden><div class="skel" style="height:40px;border-radius:12px;width:60%"></div></div>
-      <div id="room-error" hidden>
+      <div id="room-load-error" hidden>
         <div class="banner err" role="alert"><b>Can’t load your rooms</b>Can’t reach ctxlayer. Your settings are unchanged.</div>
         <div style="margin-top:10px"><button class="btn small" id="rooms-retry" type="button">Try again</button></div>
       </div>
-      <div id="room-empty" hidden>
-        <div class="banner warn"><b>No rooms yet</b>Create or join a room in the ctxlayer app, then come back here.</div>
-        <div style="margin-top:10px"><button class="btn small" id="open-app" type="button">Open ctxlayer app</button> <button class="btn small" id="rooms-refresh" type="button">Refresh</button></div>
-      </div>
-      <div id="room-ready" hidden>
-        <div class="field" style="max-width:360px">
-          <label for="room-select">Room used on all three sites</label>
-          <select id="room-select" class="sel"></select>
+      <div class="field" style="max-width:360px">
+        <label for="room-input">Room used on all three sites</label>
+        <div class="combo">
+          <input id="room-input" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="room-list" placeholder="Type a room name or pick one" autocomplete="off" spellcheck="false">
+          <ul id="room-list" class="combo-list" role="listbox" hidden></ul>
         </div>
+        <p class="help" id="room-empty-help" hidden>Type the name of a room you've been invited to, like product-room.</p>
+        <p class="field-error" id="room-name-error" hidden></p>
+        <p id="room-checking" role="status" hidden></p>
+        <div class="banner err" id="room-unreachable" role="status" hidden></div>
       </div>
       </fieldset>
     </section>

@@ -156,6 +156,13 @@ body.opt-page { margin: 0; background: var(--bg); }
 .field input { min-height: 40px; border: 1px solid var(--ctl); border-radius: 12px; background: var(--bg); padding: 0 12px; width: 100%; }
 .field input.mono, input.mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; }
 .field input[aria-invalid="true"] { border-color: var(--danger); }
+.combo { position: relative; }
+.combo-list { position: absolute; z-index: 4; left: 0; right: 0; top: calc(100% + 4px); margin: 0; padding: 4px; list-style: none; background: var(--panel); border: 1px solid var(--line); border-radius: 12px; box-shadow: var(--shadow); max-height: 240px; overflow: auto; }
+.combo-list [role="option"] { min-height: 32px; padding: 6px 10px; border-radius: 8px; cursor: pointer; display: flex; align-items: center; }
+.combo-list [role="option"][aria-selected="true"] { background: var(--hover); }
+.combo-list [role="option"][aria-disabled="true"] { color: var(--muted); cursor: default; }
+.combo-list [role="separator"] { height: 1px; margin: 4px 8px; background: var(--line); }
+.combo-list .use { color: var(--accent); }
 .field-error { color: var(--danger); font-size: 12px; margin: 4px 0 0; }
 .label-row { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
 .token-wrap { position: relative; }

@@ -1,3 +1,4 @@
+import { OTHER_ROOM_VALUE } from "../domain/rooms";
 import { renderPopup, type PopupKind, type PopupModel } from "../ui/popup-view";
 
 interface PopupPayload extends PopupModel {
@@ -32,6 +33,12 @@ function paint(payload: PopupPayload): void {
   });
   document.getElementById("room")?.addEventListener("change", (event) => {
     const room = (event.target as HTMLSelectElement).value;
+    if (room === OTHER_ROOM_VALUE) {
+      void chrome.tabs.create({ url: chrome.runtime.getURL("options.html#room") });
+      window.close();
+      return;
+    }
+    if (!room) return;
     void chrome.runtime.sendMessage({ type: "set-room", room });
   });
   document.getElementById("site-switch")?.addEventListener("click", () => void onSite());
@@ -58,7 +65,11 @@ async function onPrimary(): Promise<void> {
     await boot();
     return;
   }
-  if (model.kind === "empty" || model.kind === "unsupported") {
+  if (model.kind === "empty") {
+    await chrome.tabs.create({ url: chrome.runtime.getURL("options.html#room") });
+    return;
+  }
+  if (model.kind === "unsupported") {
     await chrome.runtime.openOptionsPage();
     return;
   }

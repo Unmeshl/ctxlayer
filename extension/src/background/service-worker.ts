@@ -5,6 +5,7 @@ import { messageExternalId } from "../domain/external-id";
 import { formatClock } from "../domain/format";
 import { flushWhenOnline, RawStore } from "../raw/client";
 import { probeServer } from "../domain/connection";
+import { normalizeRoomName, orderedRooms, rememberRoom, validateRoomName } from "../domain/rooms";
 import { RawQueue } from "../raw/queue";
 import { publicError } from "../shared/errors";
 import {
@@ -69,9 +70,9 @@ async function handle(message: Record<string, unknown>, sender: chrome.runtime.M
     case "get-options":
       return getOptions();
     case "set-room":
-      return update(async (settings) => {
-        settings.thread = String(message.room ?? "");
-      });
+      return setRoom(String(message.room ?? ""));
+    case "check-room":
+      return checkRoom(String(message.name ?? ""));
     case "set-cap": {
       const cap = Number(message.cap);
       return update(async (settings) => {
@@ -122,7 +123,9 @@ async function handle(message: Record<string, unknown>, sender: chrome.runtime.M
 
 async function getPopup(url: string): Promise<Record<string, unknown>> {
   const settings = await refreshConnection();
-  const rooms = await readRooms();
+  if (settings.credential) await refreshRooms();
+  const localRooms = await readRooms();
+  const rooms = orderedRooms({ current: settings.thread, recent: settings.recentRooms, local: localRooms });
   let host = "";
   try {
     host = url ? new URL(url).hostname : "";
@@ -160,12 +163,13 @@ async function getOptions(): Promise<Record<string, unknown>> {
   const settings = await load();
   const signedIn = Boolean(settings.credential);
   let roomsState: string = signedIn ? "loading" : "signedout";
-  let rooms = await readRooms();
+  let localRooms = await readRooms();
   if (signedIn) {
     const refreshed = await refreshRooms();
-    rooms = refreshed.rooms;
+    localRooms = refreshed.rooms;
     roomsState = refreshed.state;
   }
+  const rooms = orderedRooms({ current: settings.thread, recent: settings.recentRooms, local: localRooms });
   const checks = {
     claude: await siteCheck("claude", settings),
     chatgpt: await siteCheck("chatgpt", settings),
@@ -180,7 +184,10 @@ async function getOptions(): Promise<Record<string, unknown>> {
     agent: settings.agent,
     room: settings.thread,
     rooms,
+    localRooms,
+    recentRooms: settings.recentRooms,
     roomsState,
+    roomsReachable: roomsState !== "error",
     sites: settings.sites,
     checks,
     cap: settings.cap,
@@ -388,16 +395,41 @@ async function refreshRooms(): Promise<{ rooms: string[]; state: string }> {
   try {
     const rooms = await api(settings).rooms();
     await chrome.storage.local.set({ [ROOMS_KEY]: rooms });
-    if (!rooms.length) return { rooms, state: "empty" };
-    if (!settings.thread && rooms[0]) {
-      settings.thread = rooms[0];
-      await save(settings);
-    }
     return { rooms, state: "ready" };
   } catch {
     const rooms = await readRooms();
     return { rooms, state: "error" };
   }
+}
+
+async function setRoom(room: string): Promise<{ ok: boolean }> {
+  const name = normalizeRoomName(room);
+  if (validateRoomName(name)) return { ok: false };
+  await update(async (settings) => {
+    settings.thread = name;
+  });
+  return { ok: true };
+}
+
+async function checkRoom(room: string): Promise<Record<string, unknown>> {
+  const name = normalizeRoomName(room);
+  const invalid = validateRoomName(name);
+  if (invalid) return { state: "invalid", error: invalid };
+  const settings = await load();
+  if (!settings.credential) return { state: "rejected" };
+  const result = await probeServer({ url: settings.serverUrl, token: settings.credential, room: name });
+  if (result.state !== "connected") {
+    return result.state === "unreachable" ? { state: result.state, host: result.host, name } : { state: result.state, name };
+  }
+  settings.thread = name;
+  settings.agent = result.agent;
+  settings.layerId = result.layerId;
+  settings.scope = result.scope;
+  settings.recentRooms = rememberRoom(settings.recentRooms, name);
+  settings.checkedAt = result.checkedAt;
+  settings.lastConnectedAt = result.checkedAt;
+  await save(settings);
+  return { state: "connected", room: name };
 }
 
 async function siteCheck(site: SiteId, settings: Settings): Promise<"off" | "found" | "missing" | "unknown"> {

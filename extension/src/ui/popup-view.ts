@@ -1,3 +1,4 @@
+import { OTHER_ROOM, OTHER_ROOM_VALUE } from "../domain/rooms";
 import { checkIcon, markIcon } from "./icons";
 
 export type PopupKind =
@@ -115,9 +116,13 @@ function bodyNodes(doc: Document, model: PopupModel): Node[] {
 
 function roomRow(doc: Document, model: PopupModel): HTMLElement {
   const select = el(doc, "select", { class: "sel", id: "room", "aria-label": "Room" }) as HTMLSelectElement;
-  const empty = el(doc, "option", { value: "" }, model.rooms.length ? COPY.choose : COPY.choose) as HTMLOptionElement;
+  const empty = el(doc, "option", { value: "" }, COPY.choose) as HTMLOptionElement;
   select.append(empty);
-  for (const room of model.rooms) select.append(el(doc, "option", { value: room }, room));
+  for (const room of model.rooms) {
+    if (room === OTHER_ROOM_VALUE) continue;
+    select.append(el(doc, "option", { value: room }, room));
+  }
+  select.append(el(doc, "option", { value: OTHER_ROOM_VALUE }, OTHER_ROOM));
   select.value = model.room && model.rooms.includes(model.room) ? model.room : "";
   if (!model.room) empty.selected = true;
   return labeled(doc, "Room", select);

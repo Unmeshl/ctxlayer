@@ -1,3 +1,4 @@
+import { normalizeRoomName, validateRoomName, RECENT_LIMIT } from "../domain/rooms";
 import type { Settings, SiteId, SiteSelectors } from "./types";
 
 export const STORAGE_KEY = "ctxlayer.settings";
@@ -16,6 +17,7 @@ export const DEFAULT_SETTINGS: Settings = {
   storeId: "ctx-local",
   layerId: "",
   scope: "",
+  recentRooms: [],
   cap: 2000,
   autoSave: false,
   agent: "",
@@ -43,6 +45,7 @@ export function mergeSettings(stored: unknown): Settings {
     storeId: typeof row.storeId === "string" && row.storeId ? row.storeId : DEFAULT_SETTINGS.storeId,
     layerId: typeof row.layerId === "string" ? row.layerId : "",
     scope: row.scope === "org" || row.scope === "team" || row.scope === "personal" ? row.scope : "",
+    recentRooms: recentList(row.recentRooms),
     cap,
     autoSave: row.autoSave === true,
     agent: typeof row.agent === "string" ? row.agent : "",
@@ -50,6 +53,19 @@ export function mergeSettings(stored: unknown): Settings {
     lastUpdatedAt: typeof row.lastUpdatedAt === "number" ? row.lastUpdatedAt : null,
     checkedAt: typeof row.checkedAt === "number" ? row.checkedAt : null,
   };
+}
+
+function recentList(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  const out: string[] = [];
+  for (const item of value) {
+    if (typeof item !== "string") continue;
+    const name = normalizeRoomName(item);
+    if (validateRoomName(name) || out.includes(name)) continue;
+    out.push(name);
+    if (out.length === RECENT_LIMIT) break;
+  }
+  return out;
 }
 
 function storedServer(row: { serverUrl?: unknown; storeUrl?: unknown; apiBase?: unknown }): string {

@@ -29,6 +29,8 @@ export interface Settings {
   layerId: string;
   /** Empty until has-new reports one. */
   scope: LayerScope;
+  /** Typed rooms that passed has-new. Newest first, at most 10. */
+  recentRooms: string[];
   /** Characters inserted at once. Default 2,000. */
   cap: 1000 | 2000 | 4000;
   /** Save a handoff after each answer. Opt-in, default off. */

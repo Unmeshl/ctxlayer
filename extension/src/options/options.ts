@@ -1,5 +1,16 @@
 import { checkIcon } from "../ui/icons";
-import { canTestConnection, connectedLine, isDefaultServer, savedTokenLine, validateServerUrl, validateToken, DEFAULT_SERVER } from "../domain/connection";
+import { canTestConnection, connectedLine, isDefaultServer, savedTokenLine, unreachableMessage, validateServerUrl, validateToken, DEFAULT_SERVER } from "../domain/connection";
+import {
+  checkingLabel,
+  filterRooms,
+  roomForbidden,
+  ROOM_EMPTY_HELP,
+  ROOM_TOKEN_REJECTED,
+  showUseOption,
+  useLabel,
+  validateRoomName,
+  normalizeRoomName,
+} from "../domain/rooms";
 import type { SiteId } from "../shared/types";
 import { SITE_HOST } from "../shared/types";
 
@@ -9,7 +20,10 @@ interface OptionsPayload {
   agent: string;
   room: string;
   rooms: string[];
-  roomsState: "loading" | "error" | "empty" | "ready" | "signedout";
+  localRooms: string[];
+  recentRooms: string[];
+  roomsState: "loading" | "error" | "ready" | "signedout";
+  roomsReachable: boolean;
   sites: Record<SiteId, boolean>;
   checks: Record<SiteId, "off" | "found" | "missing" | "unknown">;
   cap: 1000 | 2000 | 4000;
@@ -26,6 +40,9 @@ const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as 
 let links = { privacyUrl: "", appUrl: "" };
 let wired = false;
 let bootGen = 0;
+let activeRoom = "";
+let roomChoices: string[] = [];
+let roomsReachable = true;
 
 void boot();
 
@@ -68,15 +85,18 @@ function paint(p: OptionsPayload): void {
   const name = $("signed-name");
   name.textContent = p.agent ? `Signed in as ${p.agent}` : "Signed in";
   $("signed-note").textContent = p.agent ? `Posts appear as “${p.agent}” and are marked “via extension”.` : "";
-  $("room-signed-out").hidden = p.roomsState !== "signedout";
-  $("room-loading").hidden = p.roomsState !== "loading";
-  $("room-error").hidden = p.roomsState !== "error";
-  $("room-empty").hidden = p.roomsState !== "empty";
-  $("room-ready").hidden = p.roomsState !== "ready";
-  const select = $<HTMLSelectElement>("room-select");
-  select.replaceChildren();
-  for (const room of p.rooms) select.append(new Option(room, room));
-  if (p.rooms.includes(p.room)) select.value = p.room;
+  activeRoom = p.room;
+  roomChoices = p.rooms;
+  roomsReachable = p.roomsReachable;
+  const roomInput = $<HTMLInputElement>("room-input");
+  if (document.activeElement !== roomInput) roomInput.value = p.room;
+  $("room-load-error").hidden = p.roomsState !== "error";
+  $("room-empty-help").hidden = p.localRooms.length > 0 || p.recentRooms.length > 0;
+  $("room-empty-help").textContent = ROOM_EMPTY_HELP;
+  if (location.hash === "#room") {
+    roomInput.focus();
+    renderRoomList(roomInput.value);
+  }
   (["claude", "chatgpt", "grok"] as SiteId[]).forEach((site) => {
     const sw = $<HTMLButtonElement>(site);
     const on = p.sites[site];
@@ -94,6 +114,185 @@ function paint(p: OptionsPayload): void {
     : "Off. When on, you still see a short preview before anything is posted.";
 }
 
+function wireRoom(): void {
+  const input = $<HTMLInputElement>("room-input");
+  const list = $("room-list");
+  list.className = "combo-list";
+  input.addEventListener("focus", () => renderRoomList(input.value));
+  input.addEventListener("input", () => {
+    clearRoomError();
+    renderRoomList(input.value);
+  });
+  input.addEventListener("keydown", (event) => {
+    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      event.preventDefault();
+      if (list.hidden) renderRoomList(input.value);
+      const options = [...list.querySelectorAll<HTMLElement>("[role='option']")];
+      if (!options.length) return;
+      roomActive = event.key === "ArrowDown" ? Math.min(options.length - 1, roomActive + 1) : Math.max(0, roomActive - 1);
+      markRoomActive(options);
+      return;
+    }
+    if (event.key === "Escape") {
+      closeRoomList();
+      return;
+    }
+    if (event.key !== "Enter") return;
+    event.preventDefault();
+    const options = [...list.querySelectorAll<HTMLElement>("[role='option']")];
+    const current = options[roomActive];
+    if (current?.dataset.use === "true") {
+      void useTypedRoom(input.value);
+      return;
+    }
+    if (current?.dataset.room) {
+      void selectListedRoom(current.dataset.room);
+      return;
+    }
+    const name = normalizeRoomName(input.value);
+    if (name && roomChoices.includes(name)) void selectListedRoom(name);
+    else void useTypedRoom(input.value);
+  });
+  input.addEventListener("blur", () => {
+    window.setTimeout(() => {
+      if (list.contains(document.activeElement)) return;
+      closeRoomList();
+      if (!input.value.trim()) return;
+      const invalid = validateRoomName(input.value);
+      if (invalid) setRoomError(invalid);
+    }, 0);
+  });
+}
+
+let roomActive = -1;
+let pendingRoom = "";
+
+function renderRoomList(typed: string): void {
+  const input = $<HTMLInputElement>("room-input");
+  const list = $("room-list");
+  const shown = filterRooms(roomChoices, typed);
+  list.replaceChildren();
+  shown.forEach((room, index) => {
+    const option = document.createElement("li");
+    option.setAttribute("role", "option");
+    option.id = `room-opt-${index}`;
+    option.dataset.room = room;
+    option.textContent = room;
+    option.addEventListener("mousedown", (event) => event.preventDefault());
+    option.addEventListener("click", () => void selectListedRoom(room));
+    list.append(option);
+  });
+  if (showUseOption(typed, roomChoices)) {
+    if (shown.length) {
+      const rule = document.createElement("li");
+      rule.setAttribute("role", "separator");
+      list.append(rule);
+    }
+    const use = document.createElement("li");
+    use.setAttribute("role", "option");
+    use.id = "room-opt-use";
+    use.className = "use";
+    use.dataset.use = "true";
+    use.textContent = useLabel(typed);
+    const disabled = !roomsReachable || validateRoomName(typed) != null;
+    if (disabled) use.setAttribute("aria-disabled", "true");
+    use.addEventListener("mousedown", (event) => event.preventDefault());
+    use.addEventListener("click", () => {
+      if (use.getAttribute("aria-disabled") === "true") {
+        const invalid = validateRoomName(typed);
+        if (invalid) setRoomError(invalid);
+        return;
+      }
+      void useTypedRoom(typed);
+    });
+    list.append(use);
+  }
+  roomActive = -1;
+  const open = list.childElementCount > 0;
+  list.hidden = !open;
+  input.setAttribute("aria-expanded", String(open));
+  input.removeAttribute("aria-activedescendant");
+}
+
+function closeRoomList(): void {
+  $("room-list").hidden = true;
+  $<HTMLInputElement>("room-input").setAttribute("aria-expanded", "false");
+  roomActive = -1;
+}
+
+function markRoomActive(options: HTMLElement[]): void {
+  options.forEach((option, index) => option.setAttribute("aria-selected", String(index === roomActive)));
+  const current = options[roomActive];
+  if (current) $<HTMLInputElement>("room-input").setAttribute("aria-activedescendant", current.id);
+}
+
+async function selectListedRoom(room: string): Promise<void> {
+  closeRoomList();
+  clearRoomError();
+  $<HTMLInputElement>("room-input").value = room;
+  if (room === activeRoom) return;
+  await mutate({ type: "set-room", room });
+}
+
+async function useTypedRoom(raw: string): Promise<void> {
+  const invalid = validateRoomName(raw);
+  if (invalid) {
+    setRoomError(invalid);
+    return;
+  }
+  if (!roomsReachable) return;
+  const name = normalizeRoomName(raw);
+  pendingRoom = name;
+  closeRoomList();
+  const checking = $("room-checking");
+  checking.hidden = false;
+  checking.textContent = checkingLabel(name);
+  const input = $<HTMLInputElement>("room-input");
+  input.disabled = true;
+  const result = (await chrome.runtime.sendMessage({ type: "check-room", name })) as { state?: string; host?: string };
+  input.disabled = false;
+  checking.hidden = true;
+  $("room-unreachable").hidden = true;
+  if (result.state === "connected") {
+    clearRoomError();
+    flash();
+    await boot();
+    return;
+  }
+  if (result.state === "rejected") setRoomError(ROOM_TOKEN_REJECTED);
+  else if (result.state === "wrong-room") setRoomError(roomForbidden(name));
+  else if (result.state === "unreachable") showRoomUnreachable(result.host || "the server");
+}
+
+function showRoomUnreachable(host: string): void {
+  const banner = $("room-unreachable");
+  banner.hidden = false;
+  banner.replaceChildren(document.createTextNode(`${unreachableMessage(host)} `));
+  const again = document.createElement("button");
+  again.type = "button";
+  again.className = "btn small";
+  again.textContent = "Try again";
+  again.addEventListener("click", () => void useTypedRoom(pendingRoom));
+  banner.append(again);
+}
+
+function setRoomError(message: string): void {
+  const input = $<HTMLInputElement>("room-input");
+  const node = $("room-name-error");
+  node.hidden = false;
+  node.textContent = message;
+  input.setAttribute("aria-invalid", "true");
+  input.setAttribute("aria-describedby", "room-name-error");
+}
+
+function clearRoomError(): void {
+  const input = $<HTMLInputElement>("room-input");
+  $("room-name-error").hidden = true;
+  $("room-name-error").textContent = "";
+  input.removeAttribute("aria-invalid");
+  input.removeAttribute("aria-describedby");
+}
+
 function statusLine(on: boolean, check: OptionsPayload["checks"]["claude"]): string {
   if (!on) return "Off · extension does nothing on this site";
   if (check === "found") return "Prompt box found · checked just now";
@@ -107,10 +306,6 @@ function wire(): void {
   $("sign-out").addEventListener("click", () => void mutate({ type: "sign-out" }));
   $("remove-key").addEventListener("click", () => void mutate({ type: "remove-key" }));
   $("rooms-retry").addEventListener("click", () => void mutate({ type: "refresh-rooms" }));
-  $("rooms-refresh").addEventListener("click", () => void mutate({ type: "refresh-rooms" }));
-  $("open-app").addEventListener("click", () => {
-    if (links.appUrl) void chrome.tabs.create({ url: links.appUrl });
-  });
   $("privacy").addEventListener("click", () => {
     if (links.privacyUrl) void chrome.tabs.create({ url: links.privacyUrl });
   });
@@ -152,9 +347,7 @@ function wire(): void {
   $("token-remove").addEventListener("click", () => void mutate({ type: "remove-key" }));
   $("save-test").addEventListener("click", () => void saveAndTest());
   $("conn-allow").addEventListener("click", () => void saveAndTest());
-  $<HTMLSelectElement>("room-select").addEventListener("change", (event) => {
-    void mutate({ type: "set-room", room: (event.target as HTMLSelectElement).value });
-  });
+  wireRoom();
   $<HTMLSelectElement>("cap").addEventListener("change", (event) => {
     void mutate({ type: "set-cap", cap: Number((event.target as HTMLSelectElement).value) });
   });
@@ -275,7 +468,7 @@ async function saveAndTest(): Promise<void> {
   urlInput.disabled = true;
   tokenInput.disabled = true;
   $<HTMLButtonElement>("token-toggle").disabled = true;
-  const room = $<HTMLSelectElement>("room-select").value;
+  const room = activeRoom;
   const result = (await chrome.runtime.sendMessage({ type: "save-connection", url, token, room })) as {
     state?: string;
     agent?: string;
@@ -323,7 +516,7 @@ function renderConnectionResult(result: { state?: string; agent?: string; checke
   if (result.state === "unreachable") {
     const banner = document.createElement("div");
     banner.className = "banner err";
-    banner.textContent = `Can't reach ctxlayer at ${result.host ?? "the server"}. Check that ctx-local is running.`;
+    banner.textContent = unreachableMessage(result.host ?? "the server");
     const again = document.createElement("button");
     again.type = "button";
     again.className = "btn small";

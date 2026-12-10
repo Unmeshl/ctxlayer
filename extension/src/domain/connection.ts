@@ -54,6 +54,10 @@ export function isDefaultServer(value: string): boolean {
   }
 }
 
+export function unreachableMessage(host: string): string {
+  return `Can't reach ctxlayer at ${host}. Check that ctx-local is running.`;
+}
+
 export function hostPort(value: string): string {
   const url = new URL(value);
   return url.port ? `${url.hostname}:${url.port}` : url.hostname;
