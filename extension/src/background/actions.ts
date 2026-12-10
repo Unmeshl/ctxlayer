@@ -213,8 +213,10 @@ function postDeps(
         return { localId: saved.localId, layerId: saved.layerId || save.layer_id, scope: saved.scope || save.scope };
       } catch (error) {
         const localId = localIdFromSaveConflict(error);
-        if (localId == null) throw error;
-        return { localId, layerId: job.layerId || settings.layerId, scope: job.scope || settings.scope };
+        if (localId != null && job.localId != null && localId === job.localId) {
+          return { localId, layerId: job.layerId || settings.layerId, scope: job.scope || settings.scope };
+        }
+        throw error;
       }
     },
     pointer: (job: PostJob) => deps.raw.makePointer(job.thread, job.layerId, job.localId ?? 0, job.localId ?? 0),

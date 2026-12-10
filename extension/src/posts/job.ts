@@ -54,6 +54,7 @@ export function postExpired(job: PostJob, now: number): boolean {
 export function classifyPostFailure(error: unknown): "retry" | FailReason {
   if (error instanceof HttpError && error.status === 401) return "rejected";
   if (error instanceof HttpError && error.status === 403) return "forbidden";
+  if (error instanceof HttpError && error.status === 409) return "rejected";
   return "retry";
 }
 

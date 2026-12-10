@@ -3,7 +3,6 @@ import { OAUTH } from "../api/routes";
 import { cancelQueuedJob, flushPostJobs, loadInsertPreview, postPrefill, sendApprovedPost, settleReportedPost } from "./actions";
 import { withQueueLock } from "../posts/lock";
 import { liveJob, loggedJobId, messageKeyOf, messageSurface, PostStore } from "../posts/store";
-import { stableMessageKey } from "../domain/external-id";
 import { formatClock } from "../domain/format";
 import { flushWhenOnline, RawStore } from "../raw/client";
 import { probeServer } from "../domain/connection";
@@ -245,7 +244,7 @@ async function previewInsert(): Promise<Record<string, unknown>> {
 async function previewPost(message: Record<string, unknown>): Promise<Record<string, unknown>> {
   const settings = await load();
   if (!settings.credential) return { ok: false, state: "signedout", room: settings.thread };
-  const messageKey = await messageKeyFrom(message, String(message.text ?? ""));
+  const messageKey = messageKeyFrom(message);
   const state = await posts().load();
   const job = liveJob(state, messageKey) ?? state.jobs.find((item) => messageKeyOf(item) === messageKey && item.status === "expired") ?? null;
   const posted = await readPosted();
@@ -269,7 +268,7 @@ async function confirmPost(message: Record<string, unknown>): Promise<Record<str
   const settings = await load();
   const role = message.role === "assistant" ? "assistant" : "user";
   const raw = String(message.raw ?? "");
-  const messageKey = await messageKeyFrom(message, raw);
+  const messageKey = messageKeyFrom(message);
   try {
     const result = await sendApprovedPost(
       settings,
@@ -641,19 +640,12 @@ function rawStore(settings: Settings): RawStore {
   });
 }
 
-async function messageKeyFrom(message: Record<string, unknown>, text: string): Promise<string> {
-  const given = String(message.messageKey ?? "");
-  if (given) return given;
-  return stableMessageKey({
-    site: String(message.site ?? ""),
-    url: String(message.url ?? message.path ?? "/"),
-    siteMessageId: typeof message.siteMessageId === "string" ? message.siteMessageId : null,
-    text,
-  });
+function messageKeyFrom(message: Record<string, unknown>): string {
+  return String(message.messageKey ?? "");
 }
 
 async function rememberPost(message: Record<string, unknown>, raw: string, externalId: string, at: number): Promise<void> {
-  const baseId = await messageKeyFrom(message, raw);
+  const baseId = messageKeyFrom(message);
   const posted = await readPosted();
   posted[baseId] = {
     at,

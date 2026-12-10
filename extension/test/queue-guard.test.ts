@@ -89,6 +89,16 @@ describe("queue storage", () => {
     expect(hits).toEqual([]);
   });
 
+  it("builds a message key only inside the message-ref module", () => {
+    const root = path.join(process.cwd(), "src");
+    const hits = sources(root).filter((file) => {
+      if (file.endsWith(`${path.sep}domain${path.sep}external-id.ts`)) return false;
+      if (file.endsWith(`${path.sep}domain${path.sep}message-ref.ts`)) return false;
+      return readFileSync(file, "utf8").includes("stableMessageKey");
+    });
+    expect(hits).toEqual([]);
+  });
+
   it("writes a cancel as one set, and a canceled-plus-waiting job does not spin or send", async () => {
     const data: Record<string, unknown> = {};
     let sets = 0;

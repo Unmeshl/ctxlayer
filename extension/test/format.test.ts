@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { formatInsert } from "../src/domain/format";
 import { messageExternalId, stableMessageKey, shouldAutoPreview } from "../src/domain/external-id";
-import { postPillReady, POST_STABLE_MS } from "../src/domain/post-ready";
+import { MOUNT_DEBOUNCE_MS, POST_STABLE_MS, nextPillTrack, postPillReady, settledThreadPillMs } from "../src/domain/post-ready";
 import { hashBodies } from "../src/raw/hash";
 import { createHash } from "node:crypto";
 import { DEFAULT_SETTINGS } from "../src/shared/settings";
@@ -64,9 +64,18 @@ describe("external id", () => {
     const second = await stableMessageKey({ site: "claude", url, text: "OK", occurrence: 1 });
     expect(first).not.toBe(second);
     expect(first.split("\u001f")[1]).toBe("/chat/abc12345");
-    expect(postPillReady({ changedAt: 0, now: POST_STABLE_MS - 1, streaming: false })).toBe(false);
-    expect(postPillReady({ changedAt: 0, now: POST_STABLE_MS, streaming: false })).toBe(true);
-    expect(postPillReady({ changedAt: 0, now: POST_STABLE_MS + 10, streaming: true })).toBe(false);
+    const settled = nextPillTrack(undefined, "done", 0);
+    expect(postPillReady(settled, 0, false)).toBe(true);
+    const growing = nextPillTrack(settled, "done more", 10);
+    expect(postPillReady(growing, 10, false)).toBe(false);
+    const stable = nextPillTrack(growing, "done more", 10 + POST_STABLE_MS);
+    expect(postPillReady(stable, 10 + POST_STABLE_MS, false)).toBe(true);
+    expect(postPillReady(stable, 10 + POST_STABLE_MS, true)).toBe(false);
+    const started = performance.now();
+    const ready = Array.from({ length: 11 }, (_, i) => postPillReady(nextPillTrack(undefined, `message ${i}`, started), started, false));
+    expect(ready.every(Boolean)).toBe(true);
+    expect(settledThreadPillMs()).toBe(MOUNT_DEBOUNCE_MS);
+    expect(settledThreadPillMs()).toBeLessThan(500);
   });
 
   it("does not auto-preview unless the switch is on", () => {

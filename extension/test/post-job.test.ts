@@ -108,29 +108,56 @@ describe("queued post job", () => {
     expect(calls).toBe(1);
   });
 
-  it("continues after a 409 on its own save and does not let that job block the next one", async () => {
-    const posts = new PostStore("conflict-queue");
+  it("accepts a 409 only when the local id is this job's, and a stuck job does not block the next", async () => {
     const settings = { ...DEFAULT_SETTINGS, credential: "t", serverUrl: "http://127.0.0.1:9", thread: "room-1" };
-    let ingests = 0;
     const pointer = {
       v: 1 as const, store_id: "s", device_id: "d", thread: "room-1", msg_id_from: 42, msg_id_to: 42, sha256: "ab", scope: "personal" as const, layer_id: "user:forge",
     };
+    let ingests = 0;
+    const api = { ingestSummary: async () => { ingests += 1; return { id: 1, duplicate: false }; } };
+    const foreignPosts = new PostStore("foreign-409");
+    const foreign = await sendApprovedPost(
+      settings,
+      { raw: "foreign raw", approved: "foreign summary", role: "user", extId: "x", externalId: "claude\u001fforeign", messageKey: "claude\u001fforeign" },
+      {
+        api,
+        raw: {
+          saveNow: async () => {
+            throw new HttpError(409, { error: { code: "ext_id_conflict", message: "exists", details: { local_id: 695 } } });
+          },
+          makePointer: async () => pointer,
+        },
+        posts: foreignPosts,
+      },
+    );
+    expect(foreign.kind).toBe("failed");
+    expect(ingests).toBe(0);
+    expect((await foreignPosts.list()).some((item) => item.status === "failed")).toBe(true);
+    expect(await foreignPosts.waiting()).toEqual([]);
+
+    const ownPosts = new PostStore("own-409");
+    await ownPosts.put(job({ key: "own-job", externalId: "own-job", extId: "own-job", messageKey: "claude\u001fown", localId: 42, raw: "own raw", summary: "own summary", enqueuedAt: Date.now() }));
+    const own = await flushPostJobs(settings, {
+      api,
+      raw: {
+        saveNow: async () => {
+          throw new HttpError(409, { error: { code: "ext_id_conflict", message: "exists", details: { local_id: 42 } } });
+        },
+        makePointer: async (_thread: string, _layer: string, from: number) => ({ ...pointer, msg_id_from: from, msg_id_to: from }),
+      },
+      posts: ownPosts,
+    });
+    expect(own.sent).toHaveLength(1);
+    expect(ingests).toBe(1);
+
+    const posts = new PostStore("stuck-queue");
     const raw = {
       saveNow: async (input: { body: string }) => {
-        if (input.body === "own raw") throw new HttpError(409, { error: { code: "ext_id_conflict", message: "exists", details: { local_id: 42 } } });
         if (input.body === "stuck raw") throw new HttpError(0);
         return { localId: 7, created: true, queued: false, duplicate: false, layerId: "user:forge", scope: "personal" as const };
       },
       makePointer: async () => pointer,
     };
-    const api = { ingestSummary: async () => { ingests += 1; return { id: 1, duplicate: false }; } };
-    const own = await sendApprovedPost(
-      settings,
-      { raw: "own raw", approved: "own summary", role: "user", extId: "x", externalId: "claude\u001fmsg-own", messageKey: "claude\u001fmsg-own" },
-      { api, raw, posts },
-    );
-    expect(own.kind).toBe("posted");
-    expect(ingests).toBe(1);
     const stuck = await sendApprovedPost(
       settings,
       { raw: "stuck raw", approved: "stuck summary", role: "user", extId: "y", externalId: "claude\u001fmsg-stuck", messageKey: "claude\u001fmsg-stuck" },

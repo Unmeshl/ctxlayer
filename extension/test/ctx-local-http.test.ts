@@ -5,6 +5,7 @@ import { cancelQueuedJob, flushPostJobs, sendApprovedPost, settleReportedPost } 
 import { probeServer } from "../src/domain/connection";
 import { postSurface } from "../src/posts/job";
 import { stableMessageKey } from "../src/domain/external-id";
+import { messageRef, readMessageRef, rekeyMessageRefs, resetMessageRefCounts } from "../src/domain/message-ref";
 import { messageSurface, PostStore } from "../src/posts/store";
 import { RawStore } from "../src/raw/client";
 import { RawQueue } from "../src/raw/queue";
@@ -737,6 +738,69 @@ describe("extension client against real http_server.py and mockctx", () => {
     expect(await posts.waiting()).toEqual([]);
     expect((await cancelQueuedJob(posts, from)).kind).toBe("not_found");
     expect(ingestCount(await (await fetch(`${control}/seen`)).json()) - before).toBe(0);
+  });
+
+  it("keeps two identical id-less replies apart, and a grown message on one job", async () => {
+    resetMessageRefCounts();
+    const url = "https://claude.ai/chat/11111111-2222-4333-8444-555555555555";
+    const a = {} as Element;
+    const b = {} as Element;
+    const above = {} as Element;
+    const refA = await messageRef(a, { site: "claude", url, siteMessageId: null, text: "OK" });
+    const refB = await messageRef(b, { site: "claude", url, siteMessageId: null, text: "OK" });
+    expect(refA.key).not.toBe(refB.key);
+    await messageRef(above, { site: "claude", url, siteMessageId: null, text: "OK" });
+    expect(readMessageRef(a)?.key).toBe(refA.key);
+    expect(readMessageRef(b)?.key).toBe(refB.key);
+    const posts = new PostStore("two-ok");
+    const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).includes("/ingest") || String(input).includes("/v1/save")) throw new Error("down");
+      return fetch(input, init);
+    }) as typeof fetch;
+    const rawStore = new RawStore({ base, token, fetchImpl, queue: new RawQueue(indexedDB, () => Date.now(), "two-ok-raw") });
+    const api = new CtxApi({ base, token, fetchImpl, sleep: async () => undefined, attempts: 1 });
+    const settings = { ...DEFAULT_SETTINGS, credential: token, serverUrl: base, thread: "ok-room", layerId: "", scope: "" as const };
+    const before = ingestCount(await (await fetch(`${control}/seen`)).json());
+    const post = (messageKey: string) =>
+      sendApprovedPost(settings, { raw: "OK", approved: "OK summary", role: "assistant", extId: "x", externalId: messageKey, messageKey, site: "claude", path: "/chat/11111111-2222-4333-8444-555555555555", index: 0 }, { api, raw: rawStore, posts });
+    expect((await post(refA.key)).kind).toBe("queued");
+    expect(messageSurface(await posts.load(), refB.key)).toBe("default");
+    expect((await cancelQueuedJob(posts, refB.key)).kind).toBe("not_found");
+    expect((await posts.waiting()).map((job) => job.messageKey)).toEqual([refA.key]);
+    expect(ingestCount(await (await fetch(`${control}/seen`)).json()) - before).toBe(0);
+
+    const online = new PostStore("two-ok-up");
+    const upRaw = new RawStore({ base, token, queue: new RawQueue(indexedDB, () => Date.now(), "two-ok-up-raw") });
+    const upApi = new CtxApi({ base, token, sleep: async () => undefined, attempts: 1 });
+    const upBefore = ingestCount(await (await fetch(`${control}/seen`)).json());
+    expect((await sendApprovedPost(settings, { raw: "OK", approved: "OK summary", role: "assistant", extId: "x", externalId: refA.key, messageKey: refA.key, site: "claude", path: "/chat/11111111-2222-4333-8444-555555555555", index: 1 }, { api: upApi, raw: upRaw, posts: online })).kind).toBe("posted");
+    expect((await sendApprovedPost(settings, { raw: "OK", approved: "OK summary", role: "assistant", extId: "x", externalId: refB.key, messageKey: refB.key, site: "claude", path: "/chat/11111111-2222-4333-8444-555555555555", index: 2 }, { api: upApi, raw: upRaw, posts: online })).kind).toBe("posted");
+    expect(ingestCount(await (await fetch(`${control}/seen`)).json()) - upBefore).toBe(2);
+
+    const stream = {} as Element;
+    const partial = await messageRef(stream, { site: "claude", url, siteMessageId: null, text: "QA partial" });
+    const grown = await messageRef(stream, { site: "claude", url, siteMessageId: null, text: "QA partial PLUS FINAL" });
+    expect(grown.key).toBe(partial.key);
+    const streamPosts = new PostStore("stream-one");
+    expect((await sendApprovedPost(settings, { raw: "QA partial", approved: "partial summary", role: "assistant", extId: "x", externalId: partial.key, messageKey: partial.key, site: "claude", path: "/chat/11111111-2222-4333-8444-555555555555", index: 3 }, { api, raw: rawStore, posts: streamPosts })).kind).toBe("queued");
+    expect((await sendApprovedPost(settings, { raw: "QA partial PLUS FINAL", approved: "final summary", role: "assistant", extId: "x", externalId: grown.key, messageKey: grown.key, site: "claude", path: "/chat/11111111-2222-4333-8444-555555555555", index: 3 }, { api, raw: rawStore, posts: streamPosts })).kind).toBe("queued");
+    expect(await streamPosts.waiting()).toHaveLength(1);
+    expect(messageSurface(await streamPosts.load(), grown.key)).toBe("queued");
+
+    const fresh = {} as Element;
+    const created = await messageRef(fresh, { site: "claude", url: "https://claude.ai/new", siteMessageId: null, text: "Hello" });
+    const original = created.key;
+    const rekeyPosts = new PostStore("toast-rekey");
+    expect((await sendApprovedPost(settings, { raw: "Hello", approved: "Hello summary", role: "user", extId: "x", externalId: original, messageKey: original, pageId: "tab-9", site: "claude", path: "/new", index: 0 }, { api, raw: rawStore, posts: rekeyPosts })).kind).toBe("queued");
+    const toPath = "/chat/11111111-2222-4333-8444-555555555555";
+    expect(rekeyMessageRefs([fresh], { site: "claude", fromPath: "/new", toPath })).toBe(1);
+    expect(await rekeyPosts.rekey({ site: "claude", fromPath: "/new", toPath, pageId: "tab-9" })).toBe(1);
+    const toastKey = readMessageRef(fresh)?.key ?? "";
+    expect(toastKey).not.toBe(original);
+    expect(toastKey.split("\u001f")[1]).toBe(toPath);
+    expect((await cancelQueuedJob(rekeyPosts, toastKey)).kind).toBe("canceled");
+    expect(await rekeyPosts.waiting()).toEqual([]);
+    expect(ingestCount(await (await fetch(`${control}/seen`)).json()) - before).toBe(2);
   });
 
   it("treats a trailing newline and a shifted position as the same message", async () => {
