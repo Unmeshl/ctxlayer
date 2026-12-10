@@ -682,8 +682,8 @@ describe("extension client against real http_server.py and mockctx", () => {
     const conv = "https://claude.ai/chat/11111111-2222-4333-8444-555555555555";
     const keyA = await stableMessageKey({ site: "claude", url: conv, text: "alpha", siteMessageId: "msg-a" });
     const keyB = await stableMessageKey({ site: "claude", url: conv, text: "beta", siteMessageId: "msg-b" });
-    const idLess = await stableMessageKey({ site: "claude", url: conv, text: "only once", occurrence: 0 });
-    const twin = await stableMessageKey({ site: "claude", url: conv, text: "only once", occurrence: 1 });
+    const idLess = await stableMessageKey({ site: "claude", url: conv, text: "only once", rank: 0 });
+    const twin = await stableMessageKey({ site: "claude", url: conv, text: "only once", rank: 1 });
     expect(keyA).toBe("claude\u001fmsg-a");
     expect(keyB).toBe("claude\u001fmsg-b");
     expect(idLess.slice(0, 24)).toBe(twin.slice(0, 24));
@@ -691,7 +691,8 @@ describe("extension client against real http_server.py and mockctx", () => {
     expect(parts[0]).toBe("claude");
     expect(parts[1]).toBe("/chat/11111111-2222-4333-8444-555555555555");
     expect(parts[2]).toMatch(/^[0-9a-f]{64}$/);
-    expect(parts[3]).toBe("0");
+    expect(parts[3]).toBe("");
+    expect(parts[4]).toBe("0");
     expect(twin).not.toBe(idLess);
     const posts = new PostStore("two-messages");
     const rawStore = new RawStore({ base, token, queue: new RawQueue(indexedDB, () => Date.now(), "two-raw") });
@@ -724,8 +725,8 @@ describe("extension client against real http_server.py and mockctx", () => {
     const rawStore = new RawStore({ base, token, fetchImpl, queue: new RawQueue(indexedDB, () => Date.now(), "rekey-raw") });
     const api = new CtxApi({ base, token, fetchImpl, sleep: async () => undefined, attempts: 1 });
     const settings = { ...DEFAULT_SETTINGS, credential: token, serverUrl: base, thread: "rekey-room", layerId: "", scope: "" as const };
-    const from = await stableMessageKey({ site: "claude", url: "https://claude.ai/new", text: "Hello", occurrence: 0 });
-    const to = await stableMessageKey({ site: "claude", url: "https://claude.ai/chat/11111111-2222-4333-8444-555555555555", text: "Hello", occurrence: 0 });
+    const from = await stableMessageKey({ site: "claude", url: "https://claude.ai/new", text: "Hello", rank: 0 });
+    const to = await stableMessageKey({ site: "claude", url: "https://claude.ai/chat/11111111-2222-4333-8444-555555555555", text: "Hello", rank: 0 });
     expect(from).not.toBe(to);
     const before = ingestCount(await (await fetch(`${control}/seen`)).json());
     expect((await sendApprovedPost(
@@ -744,15 +745,25 @@ describe("extension client against real http_server.py and mockctx", () => {
   it("keeps two identical id-less replies apart, and a grown message on one job", async () => {
     resetMessageRefCounts();
     const url = "https://claude.ai/chat/11111111-2222-4333-8444-555555555555";
+    const ask = {} as Element;
+    const other = {} as Element;
     const a = {} as Element;
     const b = {} as Element;
     const above = {} as Element;
-    const refA = await messageRef(a, { site: "claude", url, siteMessageId: null, text: "OK" });
-    const refB = await messageRef(b, { site: "claude", url, siteMessageId: null, text: "OK" });
+    const thread = [
+      { element: ask, text: "ask one" },
+      { element: a, text: "OK" },
+      { element: other, text: "ask two" },
+      { element: b, text: "OK" },
+    ];
+    const refA = await messageRef(a, { site: "claude", url, siteMessageId: null, text: "OK", peers: thread });
+    const refB = await messageRef(b, { site: "claude", url, siteMessageId: null, text: "OK", peers: thread });
     expect(refA.key).not.toBe(refB.key);
-    await messageRef(above, { site: "claude", url, siteMessageId: null, text: "OK" });
-    expect(readMessageRef(a)?.key).toBe(refA.key);
-    expect(readMessageRef(b)?.key).toBe(refB.key);
+    expect(refA.rank).toBe(0);
+    expect(refB.rank).toBe(0);
+    const withHistory = [{ element: above, text: "older note" }, ...thread];
+    expect((await messageRef(a, { site: "claude", url, siteMessageId: null, text: "OK", peers: withHistory })).key).toBe(refA.key);
+    expect((await messageRef(b, { site: "claude", url, siteMessageId: null, text: "OK", peers: withHistory })).key).toBe(refB.key);
     const posts = new PostStore("two-ok");
     const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
       if (String(input).includes("/ingest") || String(input).includes("/v1/save")) throw new Error("down");
@@ -777,16 +788,6 @@ describe("extension client against real http_server.py and mockctx", () => {
     expect((await sendApprovedPost(settings, { raw: "OK", approved: "OK summary", role: "assistant", extId: "x", externalId: refA.key, messageKey: refA.key, site: "claude", path: "/chat/11111111-2222-4333-8444-555555555555", index: 1 }, { api: upApi, raw: upRaw, posts: online })).kind).toBe("posted");
     expect((await sendApprovedPost(settings, { raw: "OK", approved: "OK summary", role: "assistant", extId: "x", externalId: refB.key, messageKey: refB.key, site: "claude", path: "/chat/11111111-2222-4333-8444-555555555555", index: 2 }, { api: upApi, raw: upRaw, posts: online })).kind).toBe("posted");
     expect(ingestCount(await (await fetch(`${control}/seen`)).json()) - upBefore).toBe(2);
-
-    const stream = {} as Element;
-    const partial = await messageRef(stream, { site: "claude", url, siteMessageId: null, text: "QA partial" });
-    const grown = await messageRef(stream, { site: "claude", url, siteMessageId: null, text: "QA partial PLUS FINAL" });
-    expect(grown.key).toBe(partial.key);
-    const streamPosts = new PostStore("stream-one");
-    expect((await sendApprovedPost(settings, { raw: "QA partial", approved: "partial summary", role: "assistant", extId: "x", externalId: partial.key, messageKey: partial.key, site: "claude", path: "/chat/11111111-2222-4333-8444-555555555555", index: 3 }, { api, raw: rawStore, posts: streamPosts })).kind).toBe("queued");
-    expect((await sendApprovedPost(settings, { raw: "QA partial PLUS FINAL", approved: "final summary", role: "assistant", extId: "x", externalId: grown.key, messageKey: grown.key, site: "claude", path: "/chat/11111111-2222-4333-8444-555555555555", index: 3 }, { api, raw: rawStore, posts: streamPosts })).kind).toBe("queued");
-    expect(await streamPosts.waiting()).toHaveLength(1);
-    expect(messageSurface(await streamPosts.load(), grown.key)).toBe("queued");
 
     const fresh = {} as Element;
     const created = await messageRef(fresh, { site: "claude", url: "https://claude.ai/new", siteMessageId: null, text: "Hello" });
@@ -878,12 +879,22 @@ describe("extension client against real http_server.py and mockctx", () => {
     expect((await post(both, leftRef.key, "OK")).kind).toBe("posted");
     expect((await post(both, rightRef.key, "OK")).kind).toBe("posted");
     expect(ingestCount(await (await fetch(`${control}/seen`)).json()) - beforeBoth).toBe(2);
-    const above = make("OK");
-    const aboveRef = await see(above, "OK", [{ element: above, text: "OK" }, { element: left2, text: "OK" }, { element: right2, text: "OK" }]);
-    expect(aboveRef.key).not.toBe(leftRef.key);
-    expect(aboveRef.key).not.toBe(rightRef.key);
-    expect(readMessageRef(left2)?.key).toBe(leftRef.key);
-    expect(readMessageRef(right2)?.key).toBe(rightRef.key);
+    const history = make("older note");
+    const prompt = make("ask");
+    const kept = [
+      { element: history, text: "older note" },
+      { element: prompt, text: "ask" },
+      { element: left2, text: "OK" },
+      { element: right2, text: "OK" },
+    ];
+    const anchored = [
+      { element: prompt, text: "ask" },
+      { element: left2, text: "OK" },
+      { element: right2, text: "OK" },
+    ];
+    const beforeHistory = await see(left2, "OK", anchored);
+    expect((await see(left2, "OK", kept)).key).toBe(beforeHistory.key);
+    expect((await see(right2, "OK", kept)).key).toBe((await see(right2, "OK", anchored)).key);
 
     up = false;
     const waitingEl = make("Hold");
@@ -915,7 +926,7 @@ describe("extension client against real http_server.py and mockctx", () => {
     const stream = make("QA partial");
     const partial = await see(stream, "QA partial", [{ element: stream, text: "QA partial" }]);
     const grown = await see(stream, "QA partial PLUS FINAL", [{ element: stream, text: "QA partial PLUS FINAL" }]);
-    expect(grown.key).toBe(partial.key);
+    expect(grown.key).not.toBe(partial.key);
     const firstSight = nextPillTrack(undefined, "QA partial", 0);
     expect(postPillReady(firstSight, 0, false, true)).toBe(false);
     const edited = nextPillTrack(firstSight, "QA partial PLUS FINAL", 200);
@@ -930,6 +941,74 @@ describe("extension client against real http_server.py and mockctx", () => {
     const ingests = (seen.bodies ?? []).filter((row) => row.path === "/ingest").map((row) => JSON.stringify(row.body));
     expect(ingests.some((body) => body.includes("QA partial PLUS FINAL"))).toBe(true);
     expect(ingestCount(await (await fetch(`${control}/seen`)).json()) - beforeStream).toBe(1);
+  });
+
+  it("keeps keys when a re-render overlaps, reverses, or removes a different reply", async () => {
+    resetMessageRefCounts();
+    const url = "https://claude.ai/chat/11111111-2222-4333-8444-555555555555";
+    const live = new Set<Element>();
+    const make = (text: string): Element => {
+      const element = { get isConnected() { return live.has(element); } } as Element;
+      live.add(element);
+      return element;
+    };
+    const drop = (element: Element) => {
+      live.delete(element);
+    };
+    const see = (element: Element, text: string, peers: MessagePeer[]) =>
+      messageRef(element, { site: "claude", url, siteMessageId: null, text, peers });
+    const prompt = make("ask");
+    const oldB = make("OK");
+    const original = await see(oldB, "OK", [{ element: prompt, text: "ask" }, { element: oldB, text: "OK" }]);
+    const copy = make("OK");
+    const during = await see(copy, "OK", [{ element: prompt, text: "ask" }, { element: oldB, text: "OK" }, { element: copy, text: "OK" }]);
+    expect(during.key).not.toBe(original.key);
+    drop(oldB);
+    const settled = await see(copy, "OK", [{ element: prompt, text: "ask" }, { element: copy, text: "OK" }]);
+    expect(settled.key).toBe(original.key);
+
+    const askA = make("ask A");
+    const askB = make("ask B");
+    const replyA = make("OK");
+    const replyB = make("OK");
+    const both = [
+      { element: askA, text: "ask A" },
+      { element: replyA, text: "OK" },
+      { element: askB, text: "ask B" },
+      { element: replyB, text: "OK" },
+    ];
+    const keyA = await see(replyA, "OK", both);
+    const keyB = await see(replyB, "OK", both);
+    expect(keyA.key).not.toBe(keyB.key);
+    drop(replyA);
+    const replyB2 = make("OK");
+    const inherited = await see(replyB2, "OK", [{ element: askA, text: "ask A" }, { element: askB, text: "ask B" }, { element: replyB2, text: "OK" }]);
+    expect(inherited.key).toBe(keyB.key);
+    expect(inherited.key).not.toBe(keyA.key);
+    const posts = new PostStore("inherit-posted");
+    const rawStore = new RawStore({ base, token, queue: new RawQueue(indexedDB, () => Date.now(), "inherit-raw") });
+    const api = new CtxApi({ base, token, sleep: async () => undefined, attempts: 1 });
+    const settings = { ...DEFAULT_SETTINGS, credential: token, serverUrl: base, thread: "inherit-room", layerId: "", scope: "" as const };
+    const before = ingestCount(await (await fetch(`${control}/seen`)).json());
+    const path = "/chat/11111111-2222-4333-8444-555555555555";
+    expect((await sendApprovedPost(settings, { raw: "OK", approved: "A summary", role: "assistant", extId: "x", externalId: keyA.key, messageKey: keyA.key, site: "claude", path, index: 0 }, { api, raw: rawStore, posts })).kind).toBe("posted");
+    expect(messageSurface(await posts.load(), inherited.key)).toBe("default");
+    expect((await cancelQueuedJob(posts, inherited.key)).kind).toBe("not_found");
+    expect(messageSurface(await posts.load(), keyA.key)).toBe("posted");
+    expect(ingestCount(await (await fetch(`${control}/seen`)).json()) - before).toBe(1);
+
+    const againPrompt = make("ask");
+    const first = make("OK");
+    const second = make("OK");
+    const ordered = [{ element: againPrompt, text: "ask" }, { element: first, text: "OK" }, { element: second, text: "OK" }];
+    const fullA = await see(first, "OK", ordered);
+    const fullB = await see(second, "OK", ordered);
+    const lateA = make("OK");
+    const lateB = make("OK");
+    await see(lateB, "OK", [{ element: againPrompt, text: "ask" }, { element: lateB, text: "OK" }]);
+    const reversed = [{ element: againPrompt, text: "ask" }, { element: lateA, text: "OK" }, { element: lateB, text: "OK" }];
+    expect((await see(lateA, "OK", reversed)).key).toBe(fullA.key);
+    expect((await see(lateB, "OK", reversed)).key).toBe(fullB.key);
   });
 
   it("treats a trailing newline and a shifted position as the same message", async () => {

@@ -6,7 +6,7 @@ import { claudeSelectors } from "../src/adapters/claude";
 import { grokSelectors } from "../src/adapters/grok";
 import { readMessages } from "../src/adapters/read";
 import { messageRef, resetMessageRefCounts } from "../src/domain/message-ref";
-import { MOUNT_DEBOUNCE_MS, nextPillTrack, postPillReady } from "../src/domain/post-ready";
+import { MOUNT_DEBOUNCE_MS, clearPostingPill, nextPillTrack, postPillReady } from "../src/domain/post-ready";
 import type { SiteSelectors } from "../src/shared/types";
 
 function thread(selectors: SiteSelectors, markup: string): Document {
@@ -26,6 +26,22 @@ const grok = thread(
   grokSelectors,
   `${Array.from({ length: 10 }, (_, i) => `<article data-author="user"><div class="grok-message-text">user ${i}</div></article>`).join("")}<article data-author="assistant"><div class="grok-message-text">assistant</div></article>`,
 );
+
+describe("stale confirm", () => {
+  it("clears Posting… when the preview has to be built again", () => {
+    const pill = document.createElement("button");
+    pill.setAttribute("disabled", "true");
+    pill.setAttribute("aria-busy", "true");
+    pill.classList.add("busy");
+    pill.textContent = "Posting…";
+    clearPostingPill(pill);
+    pill.replaceChildren(document.createTextNode("Post to room"));
+    expect(pill.hasAttribute("disabled")).toBe(false);
+    expect(pill.hasAttribute("aria-busy")).toBe(false);
+    expect(pill.classList.contains("busy")).toBe(false);
+    expect(pill.textContent).toBe("Post to room");
+  });
+});
 
 describe("settled pill latency", () => {
   for (const [name, doc, selectors] of [

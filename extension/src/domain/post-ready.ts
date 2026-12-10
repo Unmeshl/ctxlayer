@@ -35,6 +35,13 @@ export function previewWentStale(previewed: string, current: string): boolean {
   return previewed !== current;
 }
 
+/** Leave Posting…. The rebuilt preview must not sit on a busy pill. */
+export function clearPostingPill(pill: Element): void {
+  pill.removeAttribute("disabled");
+  pill.removeAttribute("aria-busy");
+  pill.classList.remove("busy", "warn", "danger", "done");
+}
+
 /** How soon a settled thread can show its pills: the mount debounce alone. */
 export function settledThreadPillMs(): number {
   return MOUNT_DEBOUNCE_MS;

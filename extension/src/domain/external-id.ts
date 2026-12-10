@@ -39,25 +39,25 @@ export function isNewChatPath(path: string): boolean {
 
 /**
  * Identity of one chat message.
- * With the site's own message id: site and that id. The conversation path is left out,
- * so /new and /chat/&lt;id&gt; are the same message.
- * Without an id: site, conversation path, a hash of the normalized text, and how many
- * earlier messages in this conversation already used that same text. A trailing newline
- * does not change it. An older different message loading above does not change it.
- * Two identical replies stay separate.
+ * With the site's own message id: site and that id. The conversation path is left out.
+ * Without an id: site, conversation path, a hash of the normalized text, a hash of the
+ * nearest preceding different text (empty at the start of the thread), and the rank
+ * among connected copies that share that text and that anchor.
  */
 export async function stableMessageKey(parts: {
   site: string;
   url: string;
   siteMessageId?: string | null;
   text: string;
-  occurrence?: number;
+  anchorText?: string;
+  rank?: number;
 }): Promise<string> {
   const siteId = parts.siteMessageId?.trim() ?? "";
   if (siteId) return [parts.site, siteId].join("\u001f");
   const conversation = conversationIdFromUrl(parts.url);
-  const occurrence = parts.occurrence ?? 0;
-  return [parts.site, conversation, await sha256(normalizeMessageText(parts.text)), String(occurrence)].join("\u001f");
+  const textHash = await sha256(normalizeMessageText(parts.text));
+  const anchor = parts.anchorText?.trim() ? await sha256(normalizeMessageText(parts.anchorText)) : "";
+  return [parts.site, conversation, textHash, anchor, String(parts.rank ?? 0)].join("\u001f");
 }
 
 async function sha256(text: string): Promise<string> {

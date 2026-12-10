@@ -3,8 +3,8 @@ import { checkIcon, layersIcon, upIcon } from "../ui/icons";
 import { findComposer, findComposerBox, insertAtCaret, messageIsStreaming, messageOnBlock, readMessages, undoInsert, watchThread, type ChatMessage } from "../adapters/read";
 import { pillStyle, placeComposerPill, popoverPlacement, themeFromBackground, type Box } from "../domain/anchor";
 import { conversationIdFromUrl, isNewChatPath, shouldAutoPreview } from "../domain/external-id";
-import { messageRef, readMessageRef, rekeyMessageRefs } from "../domain/message-ref";
-import { MOUNT_DEBOUNCE_MS, POST_STABLE_MS, nextPillTrack, postPillReady, previewWentStale, type PillTrack } from "../domain/post-ready";
+import { beginMessagePass, endMessagePass, messageRef, readMessageRef, rekeyMessageRefs } from "../domain/message-ref";
+import { MOUNT_DEBOUNCE_MS, POST_STABLE_MS, clearPostingPill, nextPillTrack, postPillReady, previewWentStale, type PillTrack } from "../domain/post-ready";
 import type { InsertDraft } from "../domain/format";
 import { POST_COPY, batchPostedToast, postedToast, roomRejected, waitingBody, waitingToast } from "../domain/post-copy";
 import { formatClock } from "../domain/format";
@@ -169,7 +169,11 @@ async function mount(site: SiteId, selectors: SiteSelectors, status: PageStatus,
   const now = Date.now();
   let waitMs = 0;
   const lastAssistant = [...messages].reverse().find((message) => message.role === "assistant");
-  const peers = messages.map((message) => ({ element: message.block, text: message.text }));
+  const peers = messages.map((message) => ({ element: message.block, text: message.text, siteMessageId: message.siteId }));
+  beginMessagePass();
+  if (peers[0]) {
+    await messageRef(peers[0].element, { site, url: location.href, siteMessageId: peers[0].siteMessageId ?? null, text: peers[0].text, peers });
+  }
   const rows = await Promise.all(messages.map(async (message) => {
     const key = pillKey(message);
     const track = nextPillTrack(textSeen.get(key), message.text, now);
@@ -181,6 +185,7 @@ async function mount(site: SiteId, selectors: SiteSelectors, status: PageStatus,
     const ref = await messageRef(message.block, { site, url: location.href, siteMessageId: message.siteId, text: message.text, peers });
     return { message, messageKey: ref.key, pillKey: key, ready };
   }));
+  endMessagePass();
   if (generation !== mountGeneration) return;
   window.clearTimeout(pillWait);
   if (waitMs > 0) pillWait = window.setTimeout(() => requestMount(), waitMs);
@@ -362,7 +367,8 @@ function currentKey(block: Element): string {
 
 async function openPost(root: ShadowRoot, site: SiteId, status: PageStatus, selectors: SiteSelectors, message: ChatMessage, generation: number): Promise<void> {
   const opened = currentMessage(selectors, message);
-  const peers = readMessages(document, selectors).map((item) => ({ element: item.block, text: item.text }));
+  const peers = readMessages(document, selectors).map((item) => ({ element: item.block, text: item.text, siteMessageId: item.siteId }));
+  if (!peers.some((item) => item.element === opened.block)) peers.push({ element: opened.block, text: opened.text, siteMessageId: opened.siteId });
   const ref = await messageRef(opened.block, { site, url: location.href, siteMessageId: opened.siteId, text: opened.text, peers });
   const messageKey = ref.key;
   const previewedText = opened.text;
@@ -475,6 +481,7 @@ async function openPost(root: ShadowRoot, site: SiteId, status: PageStatus, sele
       const fresh = currentMessage(selectors, message);
       if (previewWentStale(previewedText, fresh.text)) {
         confirming = false;
+        if (pill) restorePill(pill, status);
         void openPost(root, site, status, selectors, fresh, generation);
         return;
       }
@@ -577,8 +584,7 @@ async function openSelection(site: SiteId, status: PageStatus, selectors: SiteSe
 
 function restorePill(pill: Element | null, status: PageStatus): void {
   if (!pill) return;
-  pill.removeAttribute("disabled");
-  pill.classList.remove("busy", "warn", "danger", "done");
+  clearPostingPill(pill);
   pill.replaceChildren(upIcon(), document.createTextNode("Post to room"));
   pill.setAttribute("aria-label", `Post this message to ${status.room || "the room"}`);
 }
@@ -767,19 +773,22 @@ function openWaiting(root: ShadowRoot, room: string, block: Element, queuedAt: n
 
 function openFailed(root: ShadowRoot, room: string, block: Element, reason: "rejected" | "forbidden" | "conflict"): void {
   const pop = popover(root, POST_COPY.failedPill, "below");
-  const why = reason === "forbidden" ? roomRejected(room) : reason === "conflict" ? POST_COPY.failedPill : POST_COPY.tokenRejected;
-  pop.body.append(hint(why));
+  if (reason !== "conflict") pop.body.append(hint(reason === "forbidden" ? roomRejected(room) : POST_COPY.tokenRejected));
   const pill = root.querySelector(".pbtn");
   pop.footer.append(
     smallButton(POST_COPY.cancelPost, false, () => {
       pop.close();
       void cancelQueued(root, currentKey(block), pill, room);
     }),
-    smallButton(POST_COPY.tryAgain, true, () => {
-      pop.close();
-      void retryQueued(root, currentKey(block), pill, room);
-    }),
   );
+  if (reason !== "conflict") {
+    pop.footer.append(
+      smallButton(POST_COPY.tryAgain, true, () => {
+        pop.close();
+        void retryQueued(root, currentKey(block), pill, room);
+      }),
+    );
+  }
 }
 
 function openExpired(root: ShadowRoot, site: SiteId, status: PageStatus, selectors: SiteSelectors, message: ChatMessage): void {

@@ -60,8 +60,8 @@ describe("external id", () => {
     const grown = await stableMessageKey({ site: "chatgpt", url: "https://chatgpt.com/c/other", text: "QA partial PLUS FINAL ANSWER", siteMessageId: "turn-1" });
     expect(grown).toBe(partial);
     expect(partial).toBe("chatgpt\u001fturn-1");
-    const first = await stableMessageKey({ site: "claude", url, text: "OK", occurrence: 0 });
-    const second = await stableMessageKey({ site: "claude", url, text: "OK", occurrence: 1 });
+    const first = await stableMessageKey({ site: "claude", url, text: "OK", anchorText: "ask", rank: 0 });
+    const second = await stableMessageKey({ site: "claude", url, text: "OK", anchorText: "other", rank: 0 });
     expect(first).not.toBe(second);
     expect(first.split("\u001f")[1]).toBe("/chat/abc12345");
     const settled = nextPillTrack(undefined, "done", 0);
