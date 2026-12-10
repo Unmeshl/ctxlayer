@@ -149,6 +149,8 @@ body.opt-page { margin: 0; background: var(--bg); }
 .opt .line:first-of-type { border-top: 0; }
 .opt .line .t { display: grid; }
 .opt .line .t small { color: var(--muted); font-size: 12px; }
+.opt .line .t small.warn { color: var(--warn); }
+.opt .line .t small a { color: inherit; }
 .opt ul { margin: 0; padding-left: 18px; font-size: 13px; }
 .opt li { margin: 3px 0; }
 .opt .two { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }

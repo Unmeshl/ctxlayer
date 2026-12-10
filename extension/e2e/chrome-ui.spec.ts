@@ -49,7 +49,17 @@ test("popup is 360px, a failed retest shows one state, and a page without a comp
 
     const options = await context.newPage();
     await options.goto(`chrome-extension://${extensionId}/options.html`);
-    await expect(options.locator("#claude-status")).toHaveText("Prompt box not found · the page may have changed");
+    const permitted = await worker.evaluate(async () => chrome.permissions.contains({ origins: ["https://claude.ai/*"] }));
+    const expected = permitted ? "On · open claude.ai to check" : "Off · extension does nothing on this site";
+    await expect(options.locator("#claude-status")).toHaveText(expected);
+    if (permitted) {
+      expect(status).toBe("On · open claude.ai to check");
+      await expect(options.locator("#claude")).toHaveAttribute("aria-checked", "true");
+      await expect(options.locator("#claude-status a")).toHaveAttribute("href", "https://claude.ai/");
+      await expect(options.locator("#claude-status a")).toHaveAttribute("target", "_blank");
+    } else {
+      await expect(options.locator("#claude")).toHaveAttribute("aria-checked", "false");
+    }
 
     const blank = await context.newPage();
     await blank.goto(`${mock.api}/blank`);
@@ -66,9 +76,15 @@ test("popup is 360px, a failed retest shows one state, and a page without a comp
     await options.evaluate(() => {
       const nodes = [document.getElementById("conn-result"), document.getElementById("save-test")].filter((node): node is HTMLElement => node != null);
       const seen: string[] = [];
-      (window as unknown as { __seen: string[] }).__seen = seen;
+      const mark = window as unknown as { __seen: string[]; __disabledDuringTest: boolean };
+      mark.__seen = seen;
+      mark.__disabledDuringTest = false;
+      const button = document.getElementById("save-test") as HTMLButtonElement | null;
       for (const node of nodes) {
-        new MutationObserver(() => seen.push(node.textContent ?? "")).observe(node, { childList: true, subtree: true, characterData: true });
+        new MutationObserver(() => {
+          seen.push(node.textContent ?? "");
+          if (button && button.disabled && (button.textContent ?? "").includes("Testing")) mark.__disabledDuringTest = true;
+        }).observe(node, { childList: true, subtree: true, characterData: true, attributes: true });
       }
     });
     await mock.close();
@@ -78,7 +94,12 @@ test("popup is 360px, a failed retest shows one state, and a page without a comp
     await expect(options.getByText("Connected as")).toHaveCount(0);
     await expect(options.locator("#conn-blocked")).toBeHidden();
     const seen = await options.evaluate(() => (window as unknown as { __seen: string[] }).__seen.join("\n"));
+    const disabledDuringTest = await options.evaluate(() => (window as unknown as { __disabledDuringTest: boolean }).__disabledDuringTest);
     expect(seen).toContain("Testing…");
+    expect(disabledDuringTest).toBe(true);
+    for (const shot of seen.split("\n")) {
+      expect(shot.includes("Connected as") && shot.includes("Testing")).toBe(false);
+    }
   } finally {
     await context.close();
     await mock.close().catch(() => undefined);

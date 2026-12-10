@@ -272,10 +272,11 @@ describe("extension client against real http_server.py and mockctx", () => {
     const settings = { ...DEFAULT_SETTINGS, credential: token, serverUrl: base, thread: "confirm-room", layerId: "", scope: "" as const };
     const input = { raw: job.raw, approved: job.summary, role: job.role, extId: job.extId, externalId: job.externalId, site: job.site, path: job.path, index: job.index };
     const before = ingestCount(await (await fetch(`${control}/seen`)).json());
-    await Promise.all([
+    const [confirmed] = await Promise.all([
       sendApprovedPost(settings, input, { api, raw: rawStore, posts: left }),
       flushPostJobs(settings, { api, raw: rawStore, posts: right }),
     ]);
+    expect(confirmed.kind).toBe("posted");
     expect(ingestCount(await (await fetch(`${control}/seen`)).json()) - before).toBe(1);
 
     const againName = "confirm-twice";
@@ -283,11 +284,68 @@ describe("extension client against real http_server.py and mockctx", () => {
     const b = new PostStore(indexedDB, againName);
     const second = { ...input, raw: "second raw", approved: "second summary", extId: "twice", externalId: "twice-ext" };
     const mid = ingestCount(await (await fetch(`${control}/seen`)).json());
-    await Promise.all([
+    const [firstConfirm, secondConfirm] = await Promise.all([
       sendApprovedPost(settings, second, { api, raw: rawStore, posts: a }),
       sendApprovedPost(settings, second, { api, raw: rawStore, posts: b }),
     ]);
+    expect(firstConfirm.kind).toBe("posted");
+    expect(secondConfirm.kind).toBe("posted");
     expect(ingestCount(await (await fetch(`${control}/seen`)).json()) - mid).toBe(1);
+  });
+
+  it("ingests a confirm that arrives during a flush, and resolves that confirm as posted", async () => {
+    let online = false;
+    let releaseSave: (() => void) | undefined;
+    let saveEntered: (() => void) | undefined;
+    const saveEnteredP = new Promise<void>((resolve) => {
+      saveEntered = resolve;
+    });
+    let gated = false;
+    const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (!online) throw new TypeError("down");
+      if (String(input).includes("/v1/save") && !gated) {
+        gated = true;
+        saveEntered?.();
+        await new Promise<void>((resolve) => {
+          releaseSave = resolve;
+        });
+      }
+      return fetch(input, init);
+    }) as typeof fetch;
+    const posts = new PostStore(indexedDB, "confirm-during-flush");
+    const rawStore = new RawStore({ base, token, fetchImpl, queue: new RawQueue(indexedDB, () => Date.now(), "confirm-during-raw") });
+    const api = new CtxApi({ base, token, fetchImpl, sleep: async () => undefined, attempts: 1 });
+    const settings = { ...DEFAULT_SETTINGS, credential: token, serverUrl: base, thread: "during-room", layerId: "", scope: "" as const };
+    const queued = await sendApprovedPost(
+      settings,
+      { raw: "alpha raw", approved: "alpha summary", role: "user", extId: "alpha", externalId: "during-a" },
+      { api, raw: rawStore, posts },
+    );
+    expect(queued.kind).toBe("queued");
+    online = true;
+    const before = await (await fetch(`${control}/seen`)).json();
+    const flushP = flushPostJobs(settings, { api, raw: rawStore, posts });
+    await saveEnteredP;
+    await new Promise((resolve) => setTimeout(resolve, 1));
+    const confirmP = sendApprovedPost(
+      settings,
+      { raw: "beta raw", approved: "beta summary", role: "assistant", extId: "beta", externalId: "during-b", site: "claude", path: "/chat", index: 2 },
+      { api, raw: rawStore, posts },
+    );
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    releaseSave?.();
+    const [report, confirmed] = await Promise.all([flushP, confirmP]);
+    expect(confirmed.kind).toBe("posted");
+    expect(report.sent.map((job) => job.externalId).sort()).toEqual(["during-a", "during-b"]);
+    const seen = (await (await fetch(`${control}/seen`)).json()) as { bodies: { path: string; body: Record<string, unknown> }[] };
+    const ids = (seen.bodies ?? []).filter((row) => row.path === "/ingest").map((row) => String(row.body.external_id));
+    const prior = ((before as { bodies?: { path: string; body: Record<string, unknown> }[] }).bodies ?? [])
+      .filter((row) => row.path === "/ingest")
+      .map((row) => String(row.body.external_id));
+    const fresh = ids.slice(prior.length);
+    expect(fresh.filter((id) => id === "during-b")).toEqual(["during-b"]);
+    expect(fresh.filter((id) => id === "during-a")).toEqual(["during-a"]);
+    expect(await posts.get("during-b")).toBeNull();
   });
 
   it("queues a post while the server is unreachable and ingests it once after flush", async () => {

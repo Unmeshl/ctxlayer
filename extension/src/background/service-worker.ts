@@ -1,6 +1,6 @@
 import { CtxApi } from "../api/client";
 import { OAUTH } from "../api/routes";
-import { flushPostJobs, loadInsertPreview, postPrefill, sendApprovedPost } from "./actions";
+import { flushPostJobs, loadInsertPreview, postPrefill, sendApprovedPost, settleReportedPost } from "./actions";
 import { postSurface } from "../posts/job";
 import { PostStore } from "../posts/store";
 import { messageExternalId } from "../domain/external-id";
@@ -8,6 +8,7 @@ import { formatClock } from "../domain/format";
 import { flushWhenOnline, RawStore } from "../raw/client";
 import { probeServer } from "../domain/connection";
 import { normalizeRoomName, orderedRooms, rememberRoom, validateRoomName } from "../domain/rooms";
+import { displayedSites, siteSwitchOn, withSite, type SiteCheckState } from "../domain/sites";
 import { RawQueue } from "../raw/queue";
 import { publicError } from "../shared/errors";
 import {
@@ -27,6 +28,7 @@ import { grokSelectors } from "../adapters/grok";
 const ALARM = "ctxlayer-has-new";
 let online = false;
 const ROOMS_KEY = "ctxlayer.rooms";
+const SITE_CHECK_KEY = "ctxlayer.siteChecks";
 const BASE_SELECTORS: Record<SiteId, SiteSelectors> = {
   claude: claudeSelectors,
   chatgpt: chatgptSelectors,
@@ -144,7 +146,7 @@ async function getPopup(url: string): Promise<Record<string, unknown>> {
   if (!settings.credential) kind = "signedout";
   else if (!settings.serverUrl || !reachable) kind = "unreachable";
   else if (!site) kind = "unsupported";
-  else if (!settings.sites[site]) kind = "siteoff";
+  else if (!siteSwitchOn(settings.sites[site], await sitePermitted(site))) kind = "siteoff";
   else if (!settings.thread) kind = "empty";
   else if (await composerMissing()) kind = "dom";
   let previewText = "";
@@ -185,10 +187,16 @@ async function getOptions(): Promise<Record<string, unknown>> {
     roomsState = refreshed.state;
   }
   const rooms = orderedRooms({ current: settings.thread, recent: settings.recentRooms, local: localRooms });
+  const permitted = {
+    claude: await sitePermitted("claude"),
+    chatgpt: await sitePermitted("chatgpt"),
+    grok: await sitePermitted("grok"),
+  };
+  const sites = displayedSites(settings.sites, permitted);
   const checks = {
-    claude: await siteCheck("claude", settings),
-    chatgpt: await siteCheck("chatgpt", settings),
-    grok: await siteCheck("grok", settings),
+    claude: await siteCheck("claude", sites.claude),
+    chatgpt: await siteCheck("chatgpt", sites.chatgpt),
+    grok: await siteCheck("grok", sites.grok),
   };
   return {
     signedIn,
@@ -203,7 +211,7 @@ async function getOptions(): Promise<Record<string, unknown>> {
     recentRooms: settings.recentRooms,
     roomsState,
     roomsReachable: roomsState !== "error",
-    sites: settings.sites,
+    sites,
     checks,
     cap: settings.cap,
     autoSave: settings.autoSave,
@@ -280,7 +288,7 @@ async function confirmPost(message: Record<string, unknown>): Promise<Record<str
       { api: api(settings), raw: rawStore(settings), posts: posts() },
     );
     if (result.kind === "posted") {
-      await rememberPost(message, raw, externalId);
+      await rememberPost(message, raw, externalId, result.at ?? Date.now());
       return { kind: "posted", ok: true, duplicate: result.duplicate };
     }
     return { kind: result.kind, ok: false, reason: result.kind === "failed" ? result.reason : "" };
@@ -366,7 +374,7 @@ async function pair(credential: string): Promise<{ ok: boolean }> {
 async function setSite(site: SiteId | null, on: boolean): Promise<{ ok: boolean }> {
   if (!site) return { ok: false };
   await update(async (settings) => {
-    settings.sites[site] = on;
+    settings.sites = withSite(settings.sites, site, on);
   });
   if (!on) {
     const tabs = await chrome.tabs.query({ url: `https://${SITE_HOST[site]}/*` });
@@ -474,16 +482,54 @@ async function checkRoom(room: string): Promise<Record<string, unknown>> {
   return { state: "connected", room: name };
 }
 
-async function siteCheck(site: SiteId, settings: Settings): Promise<"off" | "found" | "missing" | "unknown"> {
-  if (!settings.sites[site]) return "off";
+async function sitePermitted(site: SiteId): Promise<boolean> {
+  try {
+    return await chrome.permissions.contains({ origins: [`https://${SITE_HOST[site]}/*`] });
+  } catch {
+    return false;
+  }
+}
+
+async function siteCheck(
+  site: SiteId,
+  on: boolean,
+): Promise<{ state: SiteCheckState; at: number | null; fresh: boolean }> {
+  if (!on) return { state: "off", at: null, fresh: false };
   const tabs = await chrome.tabs.query({ url: `https://${SITE_HOST[site]}/*` });
   const tab = tabs.find((item) => item.id != null);
-  if (!tab?.id) return "unknown";
+  if (tab?.id != null) {
+    try {
+      const res = (await chrome.tabs.sendMessage(tab.id, { type: "composer-check" })) as { found?: boolean };
+      const state: SiteCheckState = res?.found ? "found" : "missing";
+      const at = Date.now();
+      await rememberSiteCheck(site, state, at);
+      return { state, at, fresh: true };
+    } catch {
+      // The tab is open, but this was not a completed check.
+    }
+  }
+  const prior = (await readSiteChecks())[site];
+  if (prior) return { state: prior.state, at: prior.at, fresh: false };
+  return { state: "unchecked", at: null, fresh: false };
+}
+
+async function readSiteChecks(): Promise<Partial<Record<SiteId, { state: "found" | "missing"; at: number }>>> {
   try {
-    const res = (await chrome.tabs.sendMessage(tab.id, { type: "composer-check" })) as { found?: boolean };
-    return res?.found ? "found" : "missing";
+    const bag = await chrome.storage.session.get(SITE_CHECK_KEY);
+    const value = bag[SITE_CHECK_KEY];
+    return value && typeof value === "object" ? (value as Partial<Record<SiteId, { state: "found" | "missing"; at: number }>>) : {};
   } catch {
-    return "unknown";
+    return {};
+  }
+}
+
+async function rememberSiteCheck(site: SiteId, state: "found" | "missing", at: number): Promise<void> {
+  const all = await readSiteChecks();
+  all[site] = { state, at };
+  try {
+    await chrome.storage.session.set({ [SITE_CHECK_KEY]: all });
+  } catch {
+    // The check still applies to this response. A later options open asks again.
   }
 }
 
@@ -546,13 +592,13 @@ async function retryPost(key: string): Promise<Record<string, unknown>> {
   await store.put(job);
   const settings = await load();
   const report = await flushPostJobs(settings, { api: api(settings), raw: rawStore(settings), posts: store });
-  if (report.sent.some((item) => item.key === key)) {
-    const sent = report.sent.find((item) => item.key === key)!;
-    await rememberPost({ site: sent.site, path: sent.path, index: sent.index, generation: 0 }, sent.raw, sent.externalId);
+  const result = await settleReportedPost(key, report, store);
+  if (result.kind === "posted") {
+    await rememberPost({ site: job.site, path: job.path, index: job.index, generation: 0 }, job.raw, job.externalId, result.at ?? Date.now());
     return { kind: "posted", ok: true };
   }
-  if (report.failed?.key === key) return { kind: "failed", ok: false, reason: report.failed.failReason };
-  return { kind: "queued", ok: false };
+  if (result.kind === "failed") return { kind: "failed", ok: false, reason: result.reason };
+  return { kind: result.kind, ok: false };
 }
 
 function rawStore(settings: Settings): RawStore {

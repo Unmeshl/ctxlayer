@@ -11,6 +11,7 @@ import {
   validateRoomName,
   normalizeRoomName,
 } from "../domain/rooms";
+import { describeSite, type SiteCheckState } from "../domain/sites";
 import type { SiteId } from "../shared/types";
 import { SITE_HOST } from "../shared/types";
 
@@ -25,7 +26,7 @@ interface OptionsPayload {
   roomsState: "loading" | "error" | "ready" | "signedout";
   roomsReachable: boolean;
   sites: Record<SiteId, boolean>;
-  checks: Record<SiteId, "off" | "found" | "missing" | "unknown">;
+  checks: Record<SiteId, { state: SiteCheckState; at: number | null; fresh: boolean }>;
   cap: 1000 | 2000 | 4000;
   autoSave: boolean;
   privacyUrl: string;
@@ -105,7 +106,7 @@ function paint(p: OptionsPayload): void {
     const on = p.sites[site];
     sw.setAttribute("aria-checked", String(on));
     sw.disabled = !p.signedIn;
-    $(`${site}-status`).textContent = statusLine(on, p.checks[site]);
+    paintSiteStatus(site, on, p.checks[site]);
   });
   $<HTMLSelectElement>("cap").value = String(p.cap);
   $<HTMLSelectElement>("cap").disabled = !p.signedIn;
@@ -296,11 +297,21 @@ function clearRoomError(): void {
   input.removeAttribute("aria-describedby");
 }
 
-function statusLine(on: boolean, check: OptionsPayload["checks"]["claude"]): string {
-  if (!on) return "Off · extension does nothing on this site";
-  if (check === "found") return "Prompt box found · checked just now";
-  if (check === "missing") return "Prompt box not found · the page may have changed";
-  return "Prompt box not found · the page may have changed";
+function paintSiteStatus(site: SiteId, on: boolean, check: OptionsPayload["checks"]["claude"]): void {
+  const node = $(`${site}-status`);
+  const view = describeSite({ on, check: check.state, host: SITE_HOST[site], at: check.at, fresh: check.fresh });
+  node.className = view.tone === "warn" ? "warn" : "";
+  node.replaceChildren(
+    ...view.parts.map((part) => {
+      if (!part.href) return document.createTextNode(part.text);
+      const link = document.createElement("a");
+      link.href = part.href;
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      link.textContent = part.text;
+      return link;
+    }),
+  );
 }
 
 function wire(): void {
@@ -407,6 +418,7 @@ async function mutate(message: unknown): Promise<void> {
 }
 
 function refreshSaveButton(): void {
+  if (showingProbe) return;
   $<HTMLButtonElement>("save-test").disabled = !canTestConnection({
     url: $<HTMLInputElement>("server-url").value,
     token: $<HTMLInputElement>("agent-token").value,
@@ -456,45 +468,47 @@ async function saveAndTest(): Promise<void> {
   if (!savedToken && validateToken(tokenInput.value).error) return;
   const url = urlInput.value.trim();
   const token = savedToken ? "" : validateToken(tokenInput.value).token;
-  clearConnectionResult();
-  showingProbe = true;
-  const probing = $("conn-result");
-  probing.replaceChildren(Object.assign(document.createElement("span"), { className: "spin" }), document.createTextNode(" Testing…"));
-  if (!isDefaultServer(url)) {
-    const origin = new URL(url).origin + "/*";
-    const granted = await chrome.permissions.request({ origins: [origin] });
-    if (!granted) {
-      clearConnectionResult();
-      $("conn-blocked").hidden = false;
-      return;
-    }
-  }
   const button = $<HTMLButtonElement>("save-test");
+  showingProbe = true;
   button.disabled = true;
   button.replaceChildren(Object.assign(document.createElement("span"), { className: "spin" }), document.createTextNode("Testing…"));
   urlInput.disabled = true;
   tokenInput.disabled = true;
   $<HTMLButtonElement>("token-toggle").disabled = true;
-  const room = activeRoom;
-  const result = (await chrome.runtime.sendMessage({ type: "save-connection", url, token, room })) as {
-    state?: string;
-    agent?: string;
-    checkedAt?: number;
-    host?: string;
-    status?: number;
-  };
-  urlInput.disabled = false;
-  tokenInput.disabled = false;
-  $<HTMLButtonElement>("token-toggle").disabled = false;
-  button.replaceChildren(document.createTextNode("Save and test"));
-  refreshSaveButton();
   clearConnectionResult();
-  renderConnectionResult(result);
-  if (result.state === "connected") {
+  $("conn-result").replaceChildren(Object.assign(document.createElement("span"), { className: "spin" }), document.createTextNode(" Testing…"));
+  try {
+    if (!isDefaultServer(url)) {
+      const origin = new URL(url).origin + "/*";
+      const granted = await chrome.permissions.request({ origins: [origin] });
+      if (!granted) {
+        clearConnectionResult();
+        $("conn-blocked").hidden = false;
+        return;
+      }
+    }
+    const room = activeRoom;
+    const result = (await chrome.runtime.sendMessage({ type: "save-connection", url, token, room })) as {
+      state?: string;
+      agent?: string;
+      checkedAt?: number;
+      host?: string;
+      status?: number;
+    };
+    clearConnectionResult();
+    renderConnectionResult(result);
+    if (result.state === "connected") {
+      tokenInput.value = "";
+      flash();
+      await boot();
+    }
+  } finally {
     showingProbe = false;
-    tokenInput.value = "";
-    flash();
-    await boot();
+    urlInput.disabled = false;
+    tokenInput.disabled = false;
+    $<HTMLButtonElement>("token-toggle").disabled = false;
+    button.replaceChildren(document.createTextNode("Save and test"));
+    refreshSaveButton();
   }
 }
 

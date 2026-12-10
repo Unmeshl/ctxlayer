@@ -1,7 +1,7 @@
 import { CtxApi } from "../api/client";
 import { formatClock, formatInsert, type InsertDraft } from "../domain/format";
 import { stepPost, type FailReason, type PostJob } from "../posts/job";
-import type { PostStore } from "../posts/store";
+import { CLAIM_LEASE_MS, type PostStore } from "../posts/store";
 import type { RawStore, SaveInput } from "../raw/client";
 import { POST_CAP } from "../shared/settings";
 import type { Settings } from "../shared/types";
@@ -39,10 +39,16 @@ export function postPrefill(role: string, raw: string): string {
 }
 
 export type PostResult =
-  | { kind: "posted"; duplicate: boolean }
+  | { kind: "posted"; duplicate: boolean; at: number | null }
   | { kind: "queued" }
   | { kind: "failed"; reason: FailReason }
   | { kind: "expired" };
+
+export interface FlushReport {
+  sent: PostJob[];
+  failed: PostJob | null;
+  expired: PostJob[];
+}
 
 export async function sendApprovedPost(
   settings: Settings,
@@ -91,46 +97,78 @@ export async function sendApprovedPost(
   await dropExpiredSiblings(deps.posts, job);
   const stored = await deps.posts.ensureWaiting(job);
   const report = await flushPostJobs(settings, deps);
-  return resultFor(stored.key, report);
+  return settleReportedPost(stored.key, report, deps.posts);
 }
 
-const flushFlights = new WeakMap<PostStore, Promise<{ sent: PostJob[]; failed: PostJob | null; expired: PostJob[] }>>();
+interface FlushFlight {
+  again: boolean;
+  promise: Promise<FlushReport>;
+}
+
+const flushFlights = new WeakMap<PostStore, FlushFlight>();
 
 export async function flushPostJobs(
   settings: Settings,
   deps: { api: Pick<CtxApi, "ingestSummary">; raw: Pick<RawStore, "saveNow" | "makePointer">; posts: PostStore; now?: number },
-): Promise<{ sent: PostJob[]; failed: PostJob | null; expired: PostJob[] }> {
+): Promise<FlushReport> {
   const inflight = flushFlights.get(deps.posts);
-  if (inflight) return inflight;
-  const run = flushPostJobsOnce(settings, deps).finally(() => flushFlights.delete(deps.posts));
-  flushFlights.set(deps.posts, run);
-  return run;
+  if (inflight) {
+    inflight.again = true;
+    return inflight.promise;
+  }
+  const flight: FlushFlight = { again: false, promise: Promise.resolve({ sent: [], failed: null, expired: [] }) };
+  flight.promise = drainPostJobs(flight, settings, deps).finally(() => {
+    if (flushFlights.get(deps.posts) === flight) flushFlights.delete(deps.posts);
+  });
+  flushFlights.set(deps.posts, flight);
+  return flight.promise;
 }
 
-async function flushPostJobsOnce(
+async function drainPostJobs(
+  flight: FlushFlight,
   settings: Settings,
   deps: { api: Pick<CtxApi, "ingestSummary">; raw: Pick<RawStore, "saveNow" | "makePointer">; posts: PostStore; now?: number },
-): Promise<{ sent: PostJob[]; failed: PostJob | null; expired: PostJob[] }> {
-  const now = deps.now ?? Date.now();
-  const waiting = await deps.posts.waiting();
+): Promise<FlushReport> {
   const sent: PostJob[] = [];
   const expired: PostJob[] = [];
   let failed: PostJob | null = null;
-  for (const job of waiting) {
-    const claimed = await deps.posts.claim(job.key, now);
-    if (!claimed) continue;
-    const outcome = await stepPost(claimed, postDeps(settings, deps, now));
-    if (outcome.type === "done") sent.push(outcome.job);
-    else if (outcome.type === "expired") expired.push(await releaseClaim(deps.posts, outcome.job));
-    else if (outcome.type === "failed") {
-      failed = await releaseClaim(deps.posts, outcome.job);
-      break;
-    } else {
-      await releaseClaim(deps.posts, outcome.job);
-      break;
+  const paused = new Set<string>();
+  for (;;) {
+    flight.again = false;
+    const now = deps.now ?? Date.now();
+    const waiting = (await deps.posts.waiting()).filter((job) => !paused.has(job.key) && !leased(job, now));
+    let claimedAny = false;
+    let pausedHere = false;
+    for (const job of waiting) {
+      const claimed = await deps.posts.claim(job.key, now);
+      if (!claimed) continue;
+      claimedAny = true;
+      const outcome = await stepPost(claimed, postDeps(settings, deps, now));
+      if (outcome.type === "done") sent.push(outcome.job);
+      else if (outcome.type === "expired") expired.push(await releaseClaim(deps.posts, outcome.job));
+      else if (outcome.type === "failed") {
+        failed = await releaseClaim(deps.posts, outcome.job);
+        return { sent, failed, expired };
+      } else {
+        await releaseClaim(deps.posts, outcome.job);
+        paused.add(outcome.job.key);
+        pausedHere = true;
+        break;
+      }
     }
+    if (flight.again) continue;
+    const more = (await deps.posts.waiting()).filter((job) => !paused.has(job.key) && !leased(job, deps.now ?? Date.now()));
+    if (more.length > 0 && (claimedAny || pausedHere)) continue;
+    await Promise.resolve();
+    if (flight.again) continue;
+    const late = (await deps.posts.waiting()).filter((job) => !paused.has(job.key) && !leased(job, deps.now ?? Date.now()));
+    if (late.length > 0 && (claimedAny || pausedHere || flight.again)) continue;
+    return { sent, failed, expired };
   }
-  return { sent, failed, expired };
+}
+
+function leased(job: PostJob, now: number): boolean {
+  return typeof job.claimedAt === "number" && now - job.claimedAt < CLAIM_LEASE_MS;
 }
 
 async function releaseClaim(posts: PostStore, job: PostJob): Promise<PostJob> {
@@ -185,9 +223,19 @@ async function dropExpiredSiblings(posts: PostStore, job: PostJob): Promise<void
   }
 }
 
-function resultFor(key: string, report: { sent: PostJob[]; failed: PostJob | null; expired: PostJob[] }): PostResult {
-  if (report.sent.some((job) => job.key === key)) return { kind: "posted", duplicate: false };
+/** Sent when the job was ingested, even if another flush did the send. Queued only while it is still waiting. */
+export async function settleReportedPost(key: string, report: FlushReport, posts: PostStore): Promise<PostResult> {
+  const sent = report.sent.find((job) => job.key === key);
+  if (sent) return { kind: "posted", duplicate: false, at: sent.sentAt };
   if (report.failed?.key === key) return { kind: "failed", reason: report.failed.failReason || "rejected" };
   if (report.expired.some((job) => job.key === key)) return { kind: "expired" };
-  return { kind: "queued" };
+  const deadline = Date.now() + CLAIM_LEASE_MS;
+  for (;;) {
+    const job = await posts.get(key);
+    if (!job) return { kind: "posted", duplicate: false, at: null };
+    if (job.status === "failed") return { kind: "failed", reason: job.failReason || "rejected" };
+    if (job.status === "expired") return { kind: "expired" };
+    if (!leased(job, Date.now()) || Date.now() > deadline) return { kind: "queued" };
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
 }
