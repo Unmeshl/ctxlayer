@@ -32,9 +32,19 @@ export function oneLine(value: string): string {
   return (value ?? "").replace(HEADER_BREAK, " ").replace(/ +/g, " ").trim();
 }
 
-/** Author header. At most 64 characters. Blank becomes "unknown". */
+/**
+ * Author header. One line, at most 64 characters, blank becomes "unknown".
+ * Brackets are removed after that, so the name cannot close the header early.
+ * A name that is only brackets is blank, and becomes "unknown".
+ */
 export function authorField(value: string): string {
-  return oneLine(value).slice(0, 64).trim() || "unknown";
+  const normalized = oneLine(value).slice(0, 64).trim() || "unknown";
+  return normalized.replace(/[\[\]]/g, "").trim() || "unknown";
+}
+
+/** True when a header line would be read as the room block's own marker. */
+function headerForgesMarker(header: string): boolean {
+  return header.startsWith("[End room context]") || header.startsWith("[Room context");
 }
 
 export function formatClock(date: Date): string {
@@ -93,8 +103,10 @@ function messageLines(messages: { author: string; when: string; body: string }[]
     .map((m) => {
       const author = authorField(m.author);
       const when = oneLine(m.when);
-      const label = when ? `${author} ${when}` : author;
-      return `[${label}] ${indentBodyLines(m.body)}`;
+      let label = when ? `${author} ${when}` : author;
+      const body = indentBodyLines(m.body);
+      if (headerForgesMarker(`[${label}]`)) label = `· ${label}`;
+      return `[${label}] ${body}`;
     });
 }
 
