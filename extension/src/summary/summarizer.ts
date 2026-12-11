@@ -1,5 +1,5 @@
 import { normalizeMessageText } from "../domain/external-id";
-import { indentBodyLines } from "../domain/format";
+import { authorField, indentBodyLines } from "../domain/format";
 
 /** Local summarizer. The server never sees the raw turns, only whatever this returns. */
 export interface Summarizer {
@@ -19,7 +19,7 @@ export class TrimmedExtractiveSummarizer implements Summarizer {
   summarize(turns: { author: string; body: string }[]): string {
     const lines = turns.map((turn) => {
       const body = indentBodyLines(normalizeMessageText(turn.body).slice(0, this.lineChars));
-      return `${turn.author}: ${body}`;
+      return `${authorField(turn.author)}: ${body}`;
     });
     while (lines.length > 1 && estimateTokens(lines.join("\n")) > this.budgetTokens) {
       lines.shift();
