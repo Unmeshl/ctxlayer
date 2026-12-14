@@ -12,6 +12,7 @@ import {
   normalizeRoomName,
 } from "../domain/rooms";
 import { linkShown } from "../domain/post-copy";
+import { reflectFreshOffer } from "../domain/fresh-chat";
 import { saveConfirmBody, saveConfirmIdentity, saveEveryTurnHelp } from "../domain/save-turn";
 import { describeSite, type SiteCheckState } from "../domain/sites";
 import type { SiteId } from "../shared/types";
@@ -128,9 +129,8 @@ function paint(p: OptionsPayload): void {
   $("save-confirm-body").textContent = saveConfirmBody(p.room);
   $("save-confirm-who").textContent = saveConfirmIdentity(p.agent);
   const fresh = $<HTMLButtonElement>("fresh-offer");
-  fresh.setAttribute("aria-checked", String(p.offerFreshChat !== false));
+  reflectFreshOffer(fresh, $("fresh-reset"), p.offerFreshChat !== false, p.freshDismissedCount ?? 0);
   fresh.disabled = !p.signedIn;
-  $("fresh-reset").hidden = !(p.offerFreshChat !== false && (p.freshDismissedCount ?? 0) > 0);
   $<HTMLButtonElement>("privacy").hidden = !linkShown(links.privacyUrl);
   $<HTMLButtonElement>("app").hidden = !linkShown(links.appUrl);
 }

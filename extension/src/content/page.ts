@@ -6,7 +6,9 @@ import { conversationIdFromUrl, isNewChatPath } from "../domain/external-id";
 import { beginMessagePass, endMessagePass, holdMessages, messageRef, readMessageRef, rekeyMessageRefs, rememberJob, resolveMessageKey, shiftConversationKey, type StoredMessage } from "../domain/message-ref";
 import { MOUNT_DEBOUNCE_MS, POST_STABLE_MS, clearPostingPill, nextPillTrack, postPillReady, previewWentStale, reconcileFlushedPosts, type PillTrack } from "../domain/post-ready";
 import type { InsertDraft } from "../domain/format";
-import { FRESH_BOX_WAIT_MS, FRESH_COPY, FRESH_DRAFT_HINT, FRESH_HINT, FRESH_OPENED, FRESH_OPENING, FRESH_UNDO_EDITED, freshBlockedView, freshCounter, freshEmpty, freshLoading, freshOfferLine, freshSeedToast, freshTitle, freshUnreachable, showFreshPill } from "../domain/fresh-chat";
+import { FRESH_BOX_WAIT_MS, FRESH_COPY, FRESH_DRAFT_HINT, FRESH_HINT, FRESH_NOT_OPENED_PILL, FRESH_OFFERS_OFF, FRESH_OPENED, FRESH_OPENING, FRESH_WONT_OFFER, freshCounter, freshEmpty, freshLoading, freshOfferLine, freshTitle, freshUnreachable, showFreshPill } from "../domain/fresh-chat";
+import { applyOpenResult, fillBlockedDialog, placeFreshSeed } from "./fresh-seed";
+import { fillSavePopover, paintSavePill } from "./save-pill";
 import { SAVE_COPY, saveIndicator, turnShouldSave, type SaveFail } from "../domain/save-turn";
 import { POST_COPY, alreadyPostedBody, batchPostedToast, conflictBody, postedToast, roomRejected, tooLateToCancel, waitingBody, waitingToast } from "../domain/post-copy";
 import { formatClock } from "../domain/format";
@@ -282,7 +284,7 @@ function syncOfferPills(root: ShadowRoot, site: SiteId, status: PageStatus, mess
   if (fresh) {
     if (fresh.dataset.blocked === "1") {
       fresh.hidden = false;
-      fresh.textContent = freshBlockedView().pill;
+      fresh.textContent = FRESH_NOT_OPENED_PILL;
     } else {
       fresh.hidden = !showFresh;
       fresh.textContent = FRESH_COPY.pill;
@@ -312,17 +314,6 @@ function currentSave(status: PageStatus) {
   });
 }
 
-function paintSavePill(save: HTMLButtonElement, view: ReturnType<typeof saveIndicator>): void {
-  save.hidden = view.state === "hidden";
-  save.textContent = view.label;
-  save.classList.remove("done", "warn", "danger", "busy");
-  if (view.state === "saved") save.classList.add("done");
-  if (view.state === "waiting") save.classList.add("warn");
-  if (view.state === "failed") save.classList.add("danger");
-  if (view.state === "paused" || view.state === "saving") save.classList.add("busy");
-  save.setAttribute("aria-label", view.label ? `${view.label} · save every turn` : "save every turn");
-  save.setAttribute("aria-live", "off");
-}
 
 function maybeSaveTurn(site: SiteId, status: PageStatus, message: ChatMessage, messageKey: string, ready: boolean): void {
   if (message.role !== "assistant") return;
@@ -369,6 +360,42 @@ async function openFresh(root: ShadowRoot, site: SiteId, status: PageStatus, sel
   const composer = findComposer(document, selectors);
   const typed = composer ? (findComposerBox(composer, selectors)?.textContent ?? "") : "";
   if (typed.trim()) pop.body.append(hint(FRESH_DRAFT_HINT));
+  const links = document.createElement("div");
+  links.className = "dismiss";
+  const ask = linkButton(FRESH_COPY.dontAsk, () => {
+    pop.close();
+    const pill = root.querySelector<HTMLButtonElement>("#fresh-chat");
+    if (pill) pill.hidden = true;
+    void chrome.runtime.sendMessage({ type: "dismiss-fresh", site, path: location.pathname });
+    toast(root, FRESH_WONT_OFFER, {
+      icon: "none",
+      action: {
+        label: FRESH_COPY.undo,
+        onClick: () => {
+          void chrome.runtime.sendMessage({ type: "undismiss-fresh", site, path: location.pathname });
+          if (pill) pill.hidden = false;
+        },
+      },
+    });
+  });
+  const off = linkButton(FRESH_COPY.turnOff, () => {
+    pop.close();
+    const pill = root.querySelector<HTMLButtonElement>("#fresh-chat");
+    if (pill) pill.hidden = true;
+    void chrome.runtime.sendMessage({ type: "turn-off-fresh" });
+    toast(root, FRESH_OFFERS_OFF, {
+      icon: "none",
+      action: {
+        label: FRESH_COPY.undo,
+        onClick: () => {
+          void chrome.runtime.sendMessage({ type: "undo-turn-off-fresh" });
+          if (pill && pill.dataset.blocked !== "1") pill.hidden = false;
+        },
+      },
+    });
+  });
+  links.append(ask, off);
+  pop.body.append(links);
   pop.footer.append(document.createTextNode(freshCounter(result?.used ?? (result?.text?.length ?? 0))));
   pop.footer.append(
     smallButton(FRESH_COPY.notNow, false, () => pop.close()),
@@ -386,86 +413,92 @@ async function openFreshTab(root: ShadowRoot, site: SiteId, room: string, text: 
     pill.textContent = FRESH_OPENING;
   }
   const opened = (await chrome.runtime.sendMessage({ type: "open-fresh", site, text, room })) as { ok?: boolean };
-  if (pill) pill.disabled = false;
-  if (!opened?.ok) {
-    if (pill) {
-      pill.dataset.blocked = "1";
-      pill.textContent = freshBlockedView().pill;
-    }
-    return;
-  }
-  toast(root, FRESH_OPENED, { icon: "none", action: { label: FRESH_COPY.dontOffer, onClick: () => undefined } });
+  if (pill) applyOpenResult(pill, opened?.ok === true);
+  if (!opened?.ok) return;
+  toast(root, FRESH_OPENED, {
+    icon: "none",
+    action: {
+      label: FRESH_COPY.dontOffer,
+      onClick: () => {
+        if (pill) pill.hidden = true;
+        void chrome.runtime.sendMessage({ type: "dismiss-fresh", site, path: location.pathname });
+        toast(root, FRESH_WONT_OFFER, {
+          icon: "none",
+          action: {
+            label: FRESH_COPY.undo,
+            onClick: () => {
+              void chrome.runtime.sendMessage({ type: "undismiss-fresh", site, path: location.pathname });
+              if (pill) pill.hidden = false;
+            },
+          },
+        });
+      },
+    },
+  });
 }
 
 function openFreshBlocked(root: ShadowRoot, site: SiteId, status: PageStatus, selectors: SiteSelectors): void {
-  const blocked = freshBlockedView();
+  const pill = root.querySelector<HTMLButtonElement>("#fresh-chat");
   const pop = popover(root, "Fresh chat", "above");
-  pop.body.append(banner("err", "alert", blocked.title, blocked.body));
-  pop.footer.append(
-    smallButton(blocked.buttons[0], false, () => pop.close()),
-    smallButton(blocked.buttons[1], true, () => {
-      const pill = root.querySelector<HTMLButtonElement>("#fresh-chat");
-      if (pill) delete pill.dataset.blocked;
+  const holder = document.createElement("div");
+  if (pill) {
+    fillBlockedDialog(holder, pill, () => {
       pop.close();
       void openFresh(root, site, status, selectors);
-    }),
-  );
+    }, () => pop.close());
+  }
+  pop.body.append(holder);
 }
 
 function openSave(root: ShadowRoot, site: SiteId, status: PageStatus): void {
   const view = currentSave(status);
   const pop = popover(root, SAVE_COPY.popTitle, "above");
-  if (view.title) pop.body.append(banner(view.state === "waiting" ? "warn" : "err", view.state === "waiting" ? "status" : "alert", view.title, view.body));
-  else pop.body.append(hint(view.body));
-  const pause = () => {
-    pop.close();
-    void chrome.runtime.sendMessage({ type: "set-save-pause", site, path: location.pathname, paused: true }).then(() => refreshPill());
-  };
-  const resume = () => {
-    pop.close();
-    void chrome.runtime.sendMessage({ type: "set-save-pause", site, path: location.pathname, paused: false }).then(() => refreshPill());
-  };
-  for (const name of view.buttons) {
-    if (name === "pause") pop.footer.append(smallButton(SAVE_COPY.pause, false, pause));
-    if (name === "resume") pop.footer.append(smallButton(SAVE_COPY.resume, true, resume));
-    if (name === "cancel") pop.footer.append(smallButton(SAVE_COPY.cancelWaiting, false, () => pop.close()));
-    if (name === "try") pop.footer.append(smallButton(SAVE_COPY.tryAgain, true, () => pop.close()));
-    if (name === "close") pop.footer.append(smallButton(SAVE_COPY.close, false, () => pop.close()));
-  }
+  const close = () => pop.close();
+  fillSavePopover(pop.body, pop.footer, view, {
+    pause: () => {
+      close();
+      void chrome.runtime.sendMessage({ type: "set-save-pause", site, path: location.pathname, paused: true }).then(() => refreshPill());
+    },
+    resume: () => {
+      close();
+      void chrome.runtime.sendMessage({ type: "set-save-pause", site, path: location.pathname, paused: false }).then(() => refreshPill());
+    },
+    cancel: close,
+    try: close,
+    close,
+  });
 }
 
 async function claimSeed(site: SiteId, selectors: SiteSelectors): Promise<void> {
   const seed = (await chrome.runtime.sendMessage({ type: "claim-seed", site })) as { text?: string; room?: string } | null;
   const text = seed?.text;
   if (!text) return;
-  const deadline = Date.now() + FRESH_BOX_WAIT_MS;
-  let box: HTMLElement | null = null;
-  while (Date.now() <= deadline) {
-    const composer = findComposer(document, selectors);
-    box = composer ? findComposerBox(composer, selectors) : null;
-    if (box) break;
-    await new Promise((resolve) => window.setTimeout(resolve, 200));
-  }
   const root = composerToast();
-  if (!box) {
-    const missing = freshSeedToast("missing");
-    toast(root, missing.text, { icon: "none", action: { label: missing.action, onClick: () => void navigator.clipboard.writeText(text) } });
-    return;
-  }
-  if ((box.textContent ?? "").trim()) {
-    const occupied = freshSeedToast("occupied");
-    toast(root, occupied.text, { icon: "none", action: { label: occupied.action, onClick: () => void navigator.clipboard.writeText(text) } });
-    return;
-  }
-  insertAtCaret(box, text);
-  box.focus();
-  const added = freshSeedToast("added");
-  toast(root, added.text, {
-    icon: "none",
-    undo: () => {
-      if (undoInsert(box, text) === "edited") toast(root, FRESH_UNDO_EDITED, { icon: "none" });
+  await placeFreshSeed({
+    text,
+    waitMs: FRESH_BOX_WAIT_MS,
+    now: () => Date.now(),
+    sleep: (ms) => new Promise((resolve) => window.setTimeout(resolve, ms)),
+    findBox: () => {
+      const composer = findComposer(document, selectors);
+      return composer ? findComposerBox(composer, selectors) : null;
+    },
+    copy: (value) => void navigator.clipboard.writeText(value),
+    notify: (notice) => {
+      if (notice.action === FRESH_COPY.undo) toast(root, notice.text, { icon: "none", undo: notice.run });
+      else if (notice.action) toast(root, notice.text, { icon: "none", action: { label: notice.action, onClick: notice.run } });
+      else toast(root, notice.text, { icon: "none" });
     },
   });
+}
+
+function linkButton(label: string, onClick: () => void): HTMLButtonElement {
+  const node = document.createElement("button");
+  node.type = "button";
+  node.className = "link";
+  node.textContent = label;
+  node.addEventListener("click", onClick);
+  return node;
 }
 
 function composerToast(): ShadowRoot {

@@ -3,7 +3,7 @@ import { OAUTH } from "../api/routes";
 import { cancelQueuedJob, flushPostJobs, loadInsertPreview, postPrefill, sendApprovedPost, settleReportedPost } from "./actions";
 import { withQueueLock } from "../posts/lock";
 import { liveJob, loggedJobId, messageKeyOf, messageSurface, PostStore, serverBase } from "../posts/store";
-import { freshChatKey, freshDismissed, freshSeedText, newChatUrl, seedUsable, type PendingSeed } from "../domain/fresh-chat";
+import { FRESH_DISMISS_MS, freshChatKey, freshDismissed, freshSeedText, newChatUrl, seedUsable, type PendingSeed } from "../domain/fresh-chat";
 import { saveChatKey } from "../domain/save-turn";
 import { messageRole } from "../domain/external-id";
 import { formatClock } from "../domain/format";
@@ -141,6 +141,18 @@ async function handle(message: Record<string, unknown>, sender: chrome.runtime.M
     case "reset-fresh-dismissed":
       await chrome.storage.local.set({ [FRESH_KEY]: {} });
       return { ok: true };
+    case "dismiss-fresh":
+      return dismissFresh(String(message.site ?? ""), String(message.path ?? ""));
+    case "undismiss-fresh":
+      return undismissFresh(String(message.site ?? ""), String(message.path ?? ""));
+    case "turn-off-fresh":
+      return update(async (settings) => {
+        settings.offerFreshChat = false;
+      });
+    case "undo-turn-off-fresh":
+      return update(async (settings) => {
+        settings.offerFreshChat = true;
+      });
     case "preview-insert":
       return previewInsert();
     case "preview-post":
@@ -412,6 +424,21 @@ async function confirmPost(message: Record<string, unknown>): Promise<Record<str
   } catch (error) {
     return { ok: false, error: publicError(error) };
   }
+}
+
+async function dismissFresh(site: string, path: string): Promise<{ ok: true; until: number }> {
+  const bag = await readBag(FRESH_KEY);
+  const until = Date.now() + FRESH_DISMISS_MS;
+  bag[freshChatKey(site, path)] = until;
+  await chrome.storage.local.set({ [FRESH_KEY]: bag });
+  return { ok: true, until };
+}
+
+async function undismissFresh(site: string, path: string): Promise<{ ok: true }> {
+  const bag = await readBag(FRESH_KEY);
+  delete bag[freshChatKey(site, path)];
+  await chrome.storage.local.set({ [FRESH_KEY]: bag });
+  return { ok: true };
 }
 
 const FRESH_KEY = "ctxlayer.freshDismissed";

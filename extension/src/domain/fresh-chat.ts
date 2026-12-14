@@ -120,6 +120,12 @@ export function freshDismissed(until: number | undefined, now: number): boolean 
   return typeof until === "number" && until > now;
 }
 
+/** The options switch shows the global offer. Reset shows only while that switch is on and a chat is dismissed. */
+export function reflectFreshOffer(button: HTMLButtonElement, reset: HTMLElement, offerOn: boolean, dismissedCount: number): void {
+  button.setAttribute("aria-checked", String(offerOn));
+  reset.hidden = !(offerOn && dismissedCount > 0);
+}
+
 export interface FreshSeedInput {
   room: string;
   timeLabel: string;
