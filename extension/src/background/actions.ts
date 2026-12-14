@@ -1,7 +1,7 @@
 import { CtxApi } from "../api/client";
 import { formatClock, formatInsert, type InsertDraft } from "../domain/format";
 import { stepPost, POST_BACKOFF_MS, type FailReason, type PostJob } from "../posts/job";
-import { dropJob, enqueue, finish, liveJob, messageKeyOf, recordOf, withQueue, type PostStore, type QueueState } from "../posts/store";
+import { adoptQueuedConnection, dropJob, enqueue, finish, liveJob, messageKeyOf, recordOf, sameJobConnection, withQueue, type PostStore, type QueueState } from "../posts/store";
 import type { RawStore, SaveInput } from "../raw/client";
 import { POST_CAP } from "../shared/settings";
 import type { Settings } from "../shared/types";
@@ -107,6 +107,9 @@ export async function sendApprovedPost(
       sentAt: null,
       nextAttemptAt: null,
       pageId: input.pageId,
+      serverUrl: settings.serverUrl.trim().replace(/\/+$/, ""),
+      agent: settings.agent,
+      holdReason: "",
     };
     dropExpiredSiblings(state, job);
     return enqueue(state, job, now, again);
@@ -154,15 +157,29 @@ async function runOne(
   deps: { api: Pick<CtxApi, "ingestSummary">; raw: Pick<RawStore, "saveNow" | "makePointer">; posts: PostStore; now?: number },
 ): Promise<{ type: "empty" | "deferred" | "dropped" } | { type: "done" | "expired" | "failed"; job: PostJob }> {
   const now = deps.now ?? Date.now();
+  adoptQueuedConnection(state, settings);
   const waiting = state.jobs
     .filter((job) => job.status === "waiting" && (job.nextAttemptAt ?? 0) <= now)
     .sort((a, b) => a.enqueuedAt - b.enqueuedAt);
-  const job = waiting[0];
-  if (!job) return { type: "empty" };
-  if (recordOf(state, job.key, now)?.outcome === "canceled") {
-    dropJob(state, job.key);
-    return { type: "dropped" };
+  if (waiting.length === 0) return { type: "empty" };
+  let dropped = false;
+  for (const candidate of waiting) {
+    if (recordOf(state, candidate.key, now)?.outcome !== "canceled") continue;
+    dropJob(state, candidate.key);
+    dropped = true;
   }
+  const open = waiting.filter((candidate) => state.jobs.some((item) => item.key === candidate.key));
+  let job: PostJob | undefined;
+  for (const candidate of open) {
+    if (!sameJobConnection(candidate, settings)) {
+      candidate.holdReason = "connection";
+      continue;
+    }
+    job = candidate;
+    break;
+  }
+  if (!job) return dropped ? { type: "dropped" } : { type: "empty" };
+  job.holdReason = "";
   const outcome = await stepPost(job, postDeps(state, settings, deps, now));
   if (outcome.type === "done") return { type: "done", job: outcome.job };
   if (outcome.type === "expired") return { type: "expired", job: outcome.job };

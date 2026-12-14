@@ -35,6 +35,12 @@ export interface PostJob {
   nextAttemptAt?: number | null;
   /** The tab that queued an id-less post, so a new-chat URL change rekeys only that tab. */
   pageId?: string;
+  /** Server base URL at enqueue. Missing on jobs queued before this field existed. */
+  serverUrl?: string;
+  /** Agent name from has-new at enqueue. Not the token. Missing on older jobs. */
+  agent?: string;
+  /** Set when the open connection is not the one this job was queued under. The job stays waiting. */
+  holdReason?: "" | "connection";
 }
 
 /** How long a retrying job waits before the flush tries it again. */

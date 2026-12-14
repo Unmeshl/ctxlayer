@@ -10,6 +10,27 @@ import { messageSurface, PostStore } from "../src/posts/store";
 import { DEFAULT_SETTINGS } from "../src/shared/settings";
 import { renderPopup } from "../src/ui/popup-view";
 
+function conn(serverUrl: string, agent: string) {
+  return { ...DEFAULT_SETTINGS, credential: "t", serverUrl, agent, thread: "room-1" };
+}
+
+function flushDeps(posts: PostStore, saved: string[]) {
+  const pointer = {
+    v: 1 as const, store_id: "s", device_id: "d", thread: "room-1", msg_id_from: 1, msg_id_to: 1, sha256: "ab", scope: "personal" as const, layer_id: "user:forge",
+  };
+  return {
+    posts,
+    api: { ingestSummary: async () => ({ id: 1, duplicate: false }) },
+    raw: {
+      saveNow: async (input: { body: string }) => {
+        saved.push(input.body);
+        return { localId: saved.length, created: true, queued: false, duplicate: false, layerId: "user:forge", scope: "personal" as const };
+      },
+      makePointer: async () => pointer,
+    },
+  };
+}
+
 function job(over: Partial<PostJob> = {}): PostJob {
   return {
     key: "ext-1",
@@ -210,6 +231,79 @@ describe("queued post job", () => {
     expect(sent?.key).toBeTruthy();
     expect(sent?.key).not.toBe(failedId);
     expect((await posts.list()).some((item) => item.status === "failed")).toBe(false);
+  });
+
+  it("keeps a queued job when the server changes, and sends it after the switch back", async () => {
+    const posts = new PostStore("hold-server");
+    const now = Date.now();
+    const home = "http://127.0.0.1:8793";
+    const other = "http://10.0.0.2:8793";
+    await posts.put(job({ key: "home", externalId: "home", extId: "home", messageKey: "m-home", raw: "home raw", summary: "home", serverUrl: home, agent: "forge", enqueuedAt: now, holdReason: "" }));
+    await posts.put(job({ key: "there", externalId: "there", extId: "there", messageKey: "m-there", raw: "there raw", summary: "there", serverUrl: other, agent: "forge", enqueuedAt: now + 1, holdReason: "" }));
+    const saved: string[] = [];
+    const deps = flushDeps(posts, saved);
+    const held = await flushPostJobs(conn(other, "forge"), deps);
+    expect(saved).toEqual(["there raw"]);
+    expect(held.sent.map((item) => item.key)).toEqual(["there"]);
+    const kept = await posts.get("home");
+    expect(kept?.status).toBe("waiting");
+    expect(kept?.holdReason).toBe("connection");
+    expect(messageSurface(await posts.load(), "m-home")).toBe("queued");
+    const back = await flushPostJobs(conn(home, "forge"), deps);
+    expect(saved).toEqual(["there raw", "home raw"]);
+    expect(back.sent.map((item) => item.key)).toEqual(["home"]);
+    expect(await posts.waiting()).toEqual([]);
+  });
+
+  it("keeps a queued job when the agent changes, and sends it after the switch back", async () => {
+    const posts = new PostStore("hold-agent");
+    const now = Date.now();
+    const url = "http://127.0.0.1:8793";
+    await posts.put(job({ key: "forge-job", externalId: "forge-job", extId: "forge-job", messageKey: "m-forge", raw: "forge raw", summary: "forge", serverUrl: url, agent: "forge", enqueuedAt: now, holdReason: "" }));
+    await posts.put(job({ key: "pixel-job", externalId: "pixel-job", extId: "pixel-job", messageKey: "m-pixel", raw: "pixel raw", summary: "pixel", serverUrl: url, agent: "pixel", enqueuedAt: now + 1, holdReason: "" }));
+    const saved: string[] = [];
+    const deps = flushDeps(posts, saved);
+    await flushPostJobs(conn(url, "pixel"), deps);
+    expect(saved).toEqual(["pixel raw"]);
+    expect((await posts.get("forge-job"))?.holdReason).toBe("connection");
+    expect((await posts.get("forge-job"))?.status).toBe("waiting");
+    await flushPostJobs(conn(url, "forge"), deps);
+    expect(saved).toEqual(["pixel raw", "forge raw"]);
+    expect(await posts.waiting()).toEqual([]);
+  });
+
+  it("stamps a queued job that has no connection with the connection that first loads it", async () => {
+    const posts = new PostStore("migrate-connection");
+    const queued = await sendApprovedPost(
+      conn("http://127.0.0.1:8793/", "forge"),
+      { raw: "queued raw", approved: "queued summary", role: "user", extId: "q", externalId: "m-queued", messageKey: "m-queued" },
+      { ...flushDeps(posts, []), raw: { saveNow: async () => { throw new HttpError(0); }, makePointer: async () => { throw new Error("offline"); } } },
+    );
+    expect(queued.kind).toBe("queued");
+    const stored = (await posts.waiting())[0];
+    expect(stored?.serverUrl).toBe("http://127.0.0.1:8793");
+    expect(stored?.agent).toBe("forge");
+    expect(stored?.holdReason ?? "").toBe("");
+
+    const legacy = new PostStore("migrate-legacy");
+    await legacy.put(job({ key: "old", externalId: "old", extId: "old", messageKey: "m-old", raw: "old raw", summary: "old", enqueuedAt: Date.now() }));
+    let saves = 0;
+    await flushPostJobs(conn("http://127.0.0.1:8793", "forge"), {
+      ...flushDeps(legacy, []),
+      raw: {
+        saveNow: async () => {
+          saves += 1;
+          throw new HttpError(0);
+        },
+        makePointer: async () => { throw new Error("offline"); },
+      },
+    });
+    const adopted = await legacy.get("old");
+    expect(saves).toBe(1);
+    expect(adopted?.serverUrl).toBe("http://127.0.0.1:8793");
+    expect(adopted?.agent).toBe("forge");
+    expect(adopted?.status).toBe("waiting");
+    expect(adopted?.holdReason ?? "").toBe("");
   });
 
   it("shows the popup count and the queued sentences", () => {

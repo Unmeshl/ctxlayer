@@ -29,6 +29,27 @@ export function queueStorageKey(name = "ctxlayer"): string {
   return `${name}.queue`;
 }
 
+export function serverBase(url: string): string {
+  return url.trim().replace(/\/+$/, "");
+}
+
+/** Jobs saved before the connection was stored take the connection that first loads them. */
+export function adoptQueuedConnection(state: QueueState, current: { serverUrl: string; agent: string }): void {
+  const serverUrl = serverBase(current.serverUrl);
+  const agent = current.agent;
+  for (const job of state.jobs) {
+    if (job.status !== "waiting") continue;
+    if (typeof job.serverUrl === "string" && typeof job.agent === "string") continue;
+    job.serverUrl = serverUrl;
+    job.agent = agent;
+    job.holdReason = "";
+  }
+}
+
+export function sameJobConnection(job: Pick<PostJob, "serverUrl" | "agent">, current: { serverUrl: string; agent: string }): boolean {
+  return serverBase(job.serverUrl ?? "") === serverBase(current.serverUrl) && (job.agent ?? "") === current.agent;
+}
+
 /**
  * The only way to change the queue. Takes the Web Lock, reads the one key, runs fn, writes that key once.
  */
