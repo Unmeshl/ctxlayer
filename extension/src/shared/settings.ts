@@ -1,3 +1,4 @@
+import { serverBase } from "../posts/store";
 import { normalizeRoomName, validateRoomName, RECENT_LIMIT } from "../domain/rooms";
 import type { Settings, SiteId, SiteSelectors } from "./types";
 
@@ -20,6 +21,10 @@ export const DEFAULT_SETTINGS: Settings = {
   recentRooms: [],
   cap: 2000,
   autoSave: false,
+  saveEveryTurn: false,
+  saveEveryTurnConfirmed: false,
+  saveEveryTurnSince: null,
+  offerFreshChat: true,
   agent: "",
   lastConnectedAt: null,
   lastUpdatedAt: null,
@@ -47,7 +52,11 @@ export function mergeSettings(stored: unknown): Settings {
     scope: row.scope === "org" || row.scope === "team" || row.scope === "personal" ? row.scope : "",
     recentRooms: recentList(row.recentRooms),
     cap,
-    autoSave: row.autoSave === true,
+    autoSave: false,
+    saveEveryTurn: row.saveEveryTurn === true,
+    saveEveryTurnConfirmed: row.saveEveryTurnConfirmed === true,
+    saveEveryTurnSince: typeof row.saveEveryTurnSince === "number" ? row.saveEveryTurnSince : null,
+    offerFreshChat: row.offerFreshChat !== false,
     agent: typeof row.agent === "string" ? row.agent : "",
     lastConnectedAt: typeof row.lastConnectedAt === "number" ? row.lastConnectedAt : null,
     lastUpdatedAt: typeof row.lastUpdatedAt === "number" ? row.lastUpdatedAt : null,
@@ -70,7 +79,7 @@ function recentList(value: unknown): string[] {
 
 function storedServer(row: { serverUrl?: unknown; storeUrl?: unknown; apiBase?: unknown }): string {
   for (const value of [row.serverUrl, row.storeUrl, row.apiBase]) {
-    if (typeof value === "string" && value.trim()) return value.replace(/\/+$/, "");
+    if (typeof value === "string" && value.trim()) return serverBase(value);
   }
   return DEFAULT_STORE_URL;
 }

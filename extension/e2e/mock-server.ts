@@ -38,6 +38,7 @@ export async function startMock(apiPort = 0): Promise<{
   api: string;
   raw: string;
   chatUrl: string;
+  longUrl: string;
   apiHits: Hit[];
   rawHits: Hit[];
   close: () => Promise<void>;
@@ -52,6 +53,7 @@ export async function startMock(apiPort = 0): Promise<{
     api: `http://127.0.0.1:${boundApi}`,
     raw: `http://127.0.0.1:${rawPort}`,
     chatUrl: `http://127.0.0.1:${boundApi}/chat`,
+    longUrl: `http://127.0.0.1:${boundApi}/long`,
     apiHits,
     rawHits,
     close: () => Promise.all([close(apiServer), close(rawServer)]).then(() => undefined),
@@ -63,6 +65,11 @@ function onApi(req: IncomingMessage, res: ServerResponse, hits: Hit[]): void {
   if (req.method === "GET" && url.startsWith("/blank")) {
     res.writeHead(200, { "content-type": "text/html" });
     res.end("<!doctype html><html><body><p>No composer here.</p></body></html>");
+    return;
+  }
+  if (req.method === "GET" && url.startsWith("/long")) {
+    res.writeHead(200, { "content-type": "text/html" });
+    res.end(longChatPage());
     return;
   }
   if (req.method === "GET" && url.startsWith("/chat")) {
@@ -120,6 +127,14 @@ function onRaw(req: IncomingMessage, res: ServerResponse, hits: Hit[]): void {
     hits.push({ url: req.url ?? "/", method: req.method ?? "GET", body, authorization: req.headers.authorization ?? "" });
     send(res, { ok: true });
   });
+}
+
+function longChatPage(): string {
+  const users = Array.from({ length: 30 }, (_, i) => `<div data-testid="user-message">Turn ${i} asks a short question.</div>`).join("");
+  return `<!doctype html><html><body>${users}
+    <div data-testid="assistant-message"><div class="markdown">A short answer.</div></div>
+    <fieldset class="composer"><div class="ProseMirror" contenteditable="true" role="textbox"></div></fieldset>
+  </body></html>`;
 }
 
 function chatPage(): string {

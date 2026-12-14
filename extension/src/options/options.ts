@@ -11,7 +11,8 @@ import {
   validateRoomName,
   normalizeRoomName,
 } from "../domain/rooms";
-import { AUTO_SAVE_HELP, linkShown } from "../domain/post-copy";
+import { linkShown } from "../domain/post-copy";
+import { saveConfirmBody, saveConfirmIdentity, saveEveryTurnHelp } from "../domain/save-turn";
 import { describeSite, type SiteCheckState } from "../domain/sites";
 import type { SiteId } from "../shared/types";
 import { SITE_HOST } from "../shared/types";
@@ -30,6 +31,10 @@ interface OptionsPayload {
   checks: Record<SiteId, { state: SiteCheckState; at: number | null; fresh: boolean }>;
   cap: 1000 | 2000 | 4000;
   autoSave: boolean;
+  saveEveryTurn: boolean;
+  saveEveryTurnConfirmed: boolean;
+  offerFreshChat: boolean;
+  freshDismissedCount: number;
   privacyUrl: string;
   appUrl: string;
   serverUrl: string;
@@ -61,7 +66,10 @@ async function boot(): Promise<void> {
   }
 }
 
+let painted: OptionsPayload | null = null;
+
 function paint(p: OptionsPayload): void {
+  painted = p;
   const url = $<HTMLInputElement>("server-url");
   if (document.activeElement !== url) url.value = p.serverUrl || DEFAULT_SERVER;
   $("reset-server").hidden = isDefaultServer(url.value);
@@ -112,9 +120,17 @@ function paint(p: OptionsPayload): void {
   $<HTMLSelectElement>("cap").value = String(p.cap);
   $<HTMLSelectElement>("cap").disabled = !p.signedIn;
   const auto = $<HTMLButtonElement>("autosave");
-  auto.setAttribute("aria-checked", String(p.autoSave));
-  auto.disabled = !p.signedIn;
-  $("auto-help").textContent = AUTO_SAVE_HELP;
+  const saving = p.saveEveryTurn === true;
+  auto.setAttribute("aria-checked", String(saving));
+  auto.disabled = !p.signedIn || !p.room;
+  $("auto-help").textContent = saveEveryTurnHelp(p.room);
+  $("save-room").hidden = Boolean(p.room) || !p.signedIn;
+  $("save-confirm-body").textContent = saveConfirmBody(p.room);
+  $("save-confirm-who").textContent = saveConfirmIdentity(p.agent);
+  const fresh = $<HTMLButtonElement>("fresh-offer");
+  fresh.setAttribute("aria-checked", String(p.offerFreshChat !== false));
+  fresh.disabled = !p.signedIn;
+  $("fresh-reset").hidden = !(p.offerFreshChat !== false && (p.freshDismissedCount ?? 0) > 0);
   $<HTMLButtonElement>("privacy").hidden = !linkShown(links.privacyUrl);
   $<HTMLButtonElement>("app").hidden = !linkShown(links.appUrl);
 }
@@ -371,8 +387,31 @@ function wire(): void {
   });
   $("autosave").addEventListener("click", () => {
     const on = $("autosave").getAttribute("aria-checked") !== "true";
-    void mutate({ type: "set-autosave", on });
+    if (!on) {
+      $("save-confirm").hidden = true;
+      void mutate({ type: "set-autosave", on: false });
+      return;
+    }
+    if (!painted?.saveEveryTurnConfirmed) {
+      $("save-confirm").hidden = false;
+      $("save-confirm-title").focus();
+      return;
+    }
+    void mutate({ type: "set-autosave", on: true, confirm: true });
   });
+  $("save-cancel").addEventListener("click", () => {
+    $("save-confirm").hidden = true;
+    $("autosave").focus();
+  });
+  $("save-turn-on").addEventListener("click", () => {
+    $("save-confirm").hidden = true;
+    void mutate({ type: "set-autosave", on: true, confirm: true });
+  });
+  $("fresh-offer").addEventListener("click", () => {
+    const on = $("fresh-offer").getAttribute("aria-checked") !== "true";
+    void mutate({ type: "set-fresh-offer", on });
+  });
+  $("fresh-reset").addEventListener("click", () => void mutate({ type: "reset-fresh-dismissed" }));
   (["claude", "chatgpt", "grok"] as SiteId[]).forEach((site) => {
     $(site).addEventListener("click", () => void toggleSite(site));
   });

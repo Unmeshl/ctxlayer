@@ -33,8 +33,16 @@ export interface Settings {
   recentRooms: string[];
   /** Characters inserted at once. Default 2,000. */
   cap: 1000 | 2000 | 4000;
-  /** Save a handoff after each answer. Opt-in, default off. */
+  /** Legacy field. v1.7 ignores it; Save every turn does not turn on from it. */
   autoSave: boolean;
+  /** Save every finished turn, off until the user confirms. */
+  saveEveryTurn: boolean;
+  /** The first-time confirm has been accepted on this profile. */
+  saveEveryTurnConfirmed: boolean;
+  /** When Save every turn was last turned on. Turns that finished earlier are not saved. */
+  saveEveryTurnSince: number | null;
+  /** Offer a fresh chat when a chat gets long. Default on. */
+  offerFreshChat: boolean;
   /** Identity returned by the server. Empty until has-new provides it. */
   agent: string;
   lastConnectedAt: number | null;

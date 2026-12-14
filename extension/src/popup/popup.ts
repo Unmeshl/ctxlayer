@@ -61,6 +61,11 @@ function paint(payload: PopupPayload): void {
       void chrome.runtime.sendMessage({ type: "cancel-post", messageKey: button.dataset.cancelPost }).then(() => boot());
     });
   });
+  document.getElementById("save-pause")?.addEventListener("click", () => {
+    const tabUrl = model?.host ? `https://${model.host}/` : "";
+    void chrome.runtime.sendMessage({ type: "set-save-pause", site: model?.host === "chatgpt.com" ? "chatgpt" : model?.host === "grok.com" ? "grok" : "claude", path: "/", paused: !model?.savePaused }).then(() => boot());
+    void tabUrl;
+  });
   document.getElementById("site-switch")?.addEventListener("click", () => void onSite());
   document.getElementById("site-switch")?.addEventListener("keydown", (event) => {
     if (event.key === " ") {

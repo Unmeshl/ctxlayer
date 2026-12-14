@@ -36,7 +36,7 @@ export function serverBase(url: string): string {
   try {
     const parsed = new URL(trimmed);
     const path = parsed.pathname.replace(/\/+$/, "");
-    return `${parsed.origin}${path === "/" ? "" : path}${parsed.search}`;
+    return `${parsed.origin}${path === "/" ? "" : path}`;
   } catch {
     return trimmed.replace(/\/+$/, "");
   }

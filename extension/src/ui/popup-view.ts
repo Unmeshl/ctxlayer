@@ -24,6 +24,8 @@ export interface PopupModel {
   lastConnectedLabel: string;
   waitingCount?: number;
   waitingPosts?: { key: string; preview: string; site: string; at: number }[];
+  saveEveryTurn?: boolean;
+  savePaused?: boolean;
 }
 
 const COPY = {
@@ -51,7 +53,10 @@ export function renderPopup(model: PopupModel, doc: Document = document): HTMLEl
   if (model.kind === "loading") primary.prepend(el(doc, "span", { class: "spin" }));
   body.append(primary);
   if (model.kind !== "signedout" && model.kind !== "unreachable" && model.kind !== "loading") {
-    body.append(el(doc, "div", { class: "muted sm", style: "text-align:center" }, COPY.nothing));
+    const line = model.saveEveryTurn && !model.savePaused && model.kind !== "dom"
+      ? `Every finished turn is saved to ${model.room}.`
+      : COPY.nothing;
+    body.append(el(doc, "div", { class: "muted sm", style: "text-align:center" }, line));
   }
   const footer = el(doc, "footer");
   const settingsBtn = el(doc, "button", { class: "link sm", id: "settings", type: "button" }, "Settings");
@@ -113,9 +118,29 @@ function bodyNodes(doc: Document, model: PopupModel): Node[] {
   nodes.push(roomRow(doc, model));
   nodes.push(postingAs(doc, model));
   if (model.kind !== "unsupported") nodes.push(siteSwitch(doc, model));
+  if (model.saveEveryTurn && model.kind !== "unreachable" && model.kind !== "unsupported" && model.kind !== "siteoff") {
+    nodes.push(saveStatus(doc, model));
+  }
   if (model.kind === "dom") nodes.push(banner(doc, "warn", "alert", COPY.promptTitle, COPY.promptBody));
   if (model.kind === "success") nodes.push(banner(doc, "ok", "status", COPY.insertedTitle, COPY.insertedBody));
   return nodes;
+}
+
+function saveStatus(doc: Document, model: PopupModel): HTMLElement {
+  const row = el(doc, "div", { class: "saverow", id: "save-row" });
+  if (model.kind === "dom") {
+    row.append(el(doc, "span", { class: "l" }, "‖ Not saving: this page may have changed"));
+    return row;
+  }
+  if (model.savePaused) {
+    row.append(el(doc, "span", { class: "l" }, "‖ Paused in this chat"), el(doc, "button", { class: "link sm", id: "save-pause", type: "button" }, "Resume"));
+    return row;
+  }
+  row.append(
+    el(doc, "span", { class: "l" }, `↑ Saving every turn to ${model.room}`),
+    el(doc, "button", { class: "link sm", id: "save-pause", type: "button" }, "Pause in this chat"),
+  );
+  return row;
 }
 
 function waitingRow(doc: Document, model: PopupModel): HTMLElement {

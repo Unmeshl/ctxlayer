@@ -131,13 +131,28 @@
         </select>
       </div>
       <p class="help">You always see a preview first. Newest messages win when the room has more than this.</p>
+      <div class="line">
+        <div class="t"><b>Offer a fresh chat when a chat gets long</b><small id="fresh-help">Shows a Fresh chat button above the prompt box. You see the summary first, and nothing is sent for you.</small></div>
+        <button class="sw" id="fresh-offer" type="button" role="switch" aria-checked="true" aria-label="Offer a fresh chat when a chat gets long"></button>
+      </div>
+      <button class="link sm" id="fresh-reset" type="button" hidden>Reset dismissed chats</button>
     </section>
 
     <section>
       <h2>Posting</h2>
       <div class="line">
-        <div class="t"><b>Save a handoff after each answer</b><small id="auto-help">You still see a short preview before anything is posted.</small></div>
-        <button class="sw" id="autosave" type="button" role="switch" aria-checked="false" aria-label="Save a handoff after each answer"></button>
+        <div class="t"><b>Save every turn</b><small id="auto-help">Off by default. When on, each finished turn is saved to your room without a preview: your message and the answer. Each is saved as the short summary a post preview shows, and the full text stays on this computer.</small></div>
+        <button class="sw" id="autosave" type="button" role="switch" aria-checked="false" aria-label="Save every turn"></button>
+      </div>
+      <p class="help" id="save-room" hidden>Choose a room first.</p>
+      <div class="confirm" id="save-confirm" role="group" hidden>
+        <b class="t" id="save-confirm-title" tabindex="-1">Save every turn without a preview?</b>
+        <div id="save-confirm-body"></div>
+        <div class="hint" id="save-confirm-who"></div>
+        <div class="btns">
+          <button class="btn small" id="save-cancel" type="button">Cancel</button>
+          <button class="btn small primary" id="save-turn-on" type="button">Turn on</button>
+        </div>
       </div>
     </section>
 
@@ -148,16 +163,16 @@
         <div>
           <b>Sent to ctxlayer</b>
           <ul>
-            <li>Only the text you see in a preview, when you press Post.</li>
+            <li>The summary of a message you post, after you preview it; or, if you turn on Save every turn, the summary of each finished turn.</li>
             <li>Your sign-in key, to prove it’s you.</li>
           </ul>
         </div>
         <div>
           <b>Never sent</b>
           <ul>
-            <li>Your prompts or the rest of the page.</li>
+            <li>The full text of your chats, or the rest of the page.</li>
             <li>Other tabs or your browsing history.</li>
-            <li>Anything you didn’t approve.</li>
+            <li>Anything you didn’t approve or turn on.</li>
           </ul>
         </div>
       </div>

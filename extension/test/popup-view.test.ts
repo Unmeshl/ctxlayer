@@ -61,15 +61,17 @@ describe("options copy", () => {
     for (const heading of ["Account", "Room", "Sites", "Room context", "Posting", "Privacy"]) {
       expect(html).toContain(`>${heading}<`);
     }
-    expect(html).toContain("Save a handoff after each answer");
+    expect(html).toContain("Save every turn");
+    expect(html).toContain("Offer a fresh chat when a chat gets long");
     expect(html).toContain('id="autosave"');
     expect(html).toContain('aria-checked="false"');
-    expect(html).toContain("You still see a short preview before anything is posted.");
+    expect(html).toContain("Off by default. When on, each finished turn is saved to your room without a preview:");
     expect(html).toContain('id="privacy" type="button" hidden');
     expect(html).toContain('id="app" type="button" hidden');
     expect(html).toContain("Open ctxlayer app");
     expect(html).not.toContain("Off. When on, you still see a short preview before anything is posted.");
-    expect(html).toContain("Only the text you see in a preview, when you press Post.");
+    expect(html).toContain("The summary of a message you post, after you preview it; or, if you turn on Save every turn, the summary of each finished turn.");
+    expect(html).toContain("Anything you didn’t approve or turn on.");
     expect(html).toContain("Remove the key, settings and posted history from this browser? This doesn’t delete anything in your room.");
   });
 });

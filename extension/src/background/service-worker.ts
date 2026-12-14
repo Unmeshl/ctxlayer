@@ -2,7 +2,9 @@ import { CtxApi } from "../api/client";
 import { OAUTH } from "../api/routes";
 import { cancelQueuedJob, flushPostJobs, loadInsertPreview, postPrefill, sendApprovedPost, settleReportedPost } from "./actions";
 import { withQueueLock } from "../posts/lock";
-import { liveJob, loggedJobId, messageKeyOf, messageSurface, PostStore } from "../posts/store";
+import { liveJob, loggedJobId, messageKeyOf, messageSurface, PostStore, serverBase } from "../posts/store";
+import { freshChatKey, freshDismissed, freshSeedText, newChatUrl, seedUsable, type PendingSeed } from "../domain/fresh-chat";
+import { saveChatKey } from "../domain/save-turn";
 import { messageRole } from "../domain/external-id";
 import { formatClock } from "../domain/format";
 import { flushWhenOnline, RawStore } from "../raw/client";
@@ -85,7 +87,14 @@ async function handle(message: Record<string, unknown>, sender: chrome.runtime.M
     }
     case "set-autosave":
       return update(async (settings) => {
-        settings.autoSave = message.on === true;
+        if (message.on === true) {
+          if (!settings.saveEveryTurnConfirmed && message.confirm !== true) return;
+          settings.saveEveryTurn = true;
+          settings.saveEveryTurnConfirmed = true;
+          settings.saveEveryTurnSince = Date.now();
+          return;
+        }
+        settings.saveEveryTurn = false;
       });
     case "set-site":
       return setSite(message.site as SiteId, message.on === true);
@@ -114,7 +123,24 @@ async function handle(message: Record<string, unknown>, sender: chrome.runtime.M
     case "refresh-rooms":
       return refreshRooms();
     case "page-status":
-      return pageStatus(message.site as SiteId);
+      return pageStatus(message.site as SiteId, sender.tab?.url ?? "");
+    case "preview-fresh":
+      return previewFresh();
+    case "open-fresh":
+      return openFresh(message.site as SiteId, String(message.room ?? ""), String(message.text ?? ""));
+    case "claim-seed":
+      return claimSeed(message.site as SiteId, sender.tab?.id);
+    case "set-save-pause":
+      return setSavePause(String(message.site ?? ""), String(message.path ?? ""), message.paused === true);
+    case "save-turn":
+      return saveTurn(message);
+    case "set-fresh-offer":
+      return update(async (settings) => {
+        settings.offerFreshChat = message.on === true;
+      });
+    case "reset-fresh-dismissed":
+      await chrome.storage.local.set({ [FRESH_KEY]: {} });
+      return { ok: true };
     case "preview-insert":
       return previewInsert();
     case "preview-post":
@@ -185,6 +211,9 @@ async function getPopup(url: string): Promise<Record<string, unknown>> {
     previewText,
     waitingCount: waitingPosts.length,
     waitingPosts,
+    saveEveryTurn: settings.saveEveryTurn && kind !== "signedout" && kind !== "unreachable",
+    savePaused: site ? (await readBag(PAUSE_KEY))[saveChatKey(site, pathOf(url))] === 1 : false,
+    siteOn: site ? siteSwitchOn(settings.sites[site], await sitePermitted(site)) : false,
   };
 }
 
@@ -226,10 +255,83 @@ async function getOptions(): Promise<Record<string, unknown>> {
     sites,
     checks,
     cap: settings.cap,
-    autoSave: settings.autoSave,
+    autoSave: false,
+    saveEveryTurn: settings.saveEveryTurn,
+    saveEveryTurnConfirmed: settings.saveEveryTurnConfirmed,
+    offerFreshChat: settings.offerFreshChat,
+    freshDismissedCount: Object.values(await readBag(FRESH_KEY)).filter((until) => freshDismissed(until, Date.now())).length,
     privacyUrl: "",
     appUrl: "",
   };
+}
+
+function pathOf(url: string): string {
+  try {
+    return url ? new URL(url).pathname : "/";
+  } catch {
+    return "/";
+  }
+}
+
+async function readBag(key: string): Promise<Record<string, number>> {
+  const bag = await chrome.storage.local.get(key);
+  const value = bag[key];
+  return value && typeof value === "object" ? (value as Record<string, number>) : {};
+}
+
+async function previewFresh(): Promise<Record<string, unknown>> {
+  const settings = await load();
+  const preview = await loadInsertPreview(api(settings), settings, new Date());
+  if (preview.state === "empty" || preview.state === "no-room") return { state: "empty" };
+  if (preview.state !== "preview" || !preview.draft) return { state: "unreachable" };
+  const seeded = freshSeedText({
+    room: settings.thread,
+    timeLabel: formatClock(new Date()),
+    summary: preview.draft.summary,
+    messages: preview.draft.messages,
+  });
+  return { state: "preview", ...seeded };
+}
+
+async function openFresh(site: SiteId, room: string, text: string): Promise<{ ok: boolean }> {
+  const seed: PendingSeed = { id: crypto.randomUUID(), site, room, text, created: Date.now() };
+  await chrome.storage.session.set({ [SEED_KEY]: seed });
+  const tab = await chrome.tabs.create({ url: newChatUrl(site), active: true });
+  seed.tabId = tab.id;
+  await chrome.storage.session.set({ [SEED_KEY]: seed });
+  return { ok: true };
+}
+
+async function claimSeed(site: SiteId, tabId: number | undefined): Promise<PendingSeed | null> {
+  const bag = await chrome.storage.session.get(SEED_KEY);
+  const seed = bag[SEED_KEY] as PendingSeed | undefined;
+  if (!seed || seed.site !== site || !seedUsable(seed, Date.now(), tabId)) return null;
+  await chrome.storage.session.remove(SEED_KEY);
+  return seed;
+}
+
+async function setSavePause(site: string, path: string, paused: boolean): Promise<{ ok: boolean }> {
+  const bag = await readBag(PAUSE_KEY);
+  const key = saveChatKey(site, path);
+  if (paused) bag[key] = 1;
+  else delete bag[key];
+  await chrome.storage.local.set({ [PAUSE_KEY]: bag });
+  return { ok: true };
+}
+
+async function saveTurn(message: Record<string, unknown>): Promise<Record<string, unknown>> {
+  const settings = await load();
+  if (!settings.saveEveryTurn || !settings.thread) return { ok: false };
+  const role = message.role === "user" ? "user" : "assistant";
+  const text = String(message.text ?? "");
+  const summary = postPrefill(role, text);
+  return confirmPost({
+    ...message,
+    role,
+    approved: summary,
+    raw: text,
+    messageKey: String(message.messageKey ?? ""),
+  });
 }
 
 async function previewInsert(): Promise<Record<string, unknown>> {
@@ -307,14 +409,39 @@ async function confirmPost(message: Record<string, unknown>): Promise<Record<str
   }
 }
 
-async function pageStatus(site: SiteId): Promise<Record<string, unknown>> {
+const FRESH_KEY = "ctxlayer.freshDismissed";
+const PAUSE_KEY = "ctxlayer.savePaused";
+const SEED_KEY = "ctxlayer.freshSeed";
+
+async function pageStatus(site: SiteId, url = ""): Promise<Record<string, unknown>> {
   const settings = await load();
   const overrides = await readSelectorOverrides();
+  let path = "/";
+  try {
+    path = url ? new URL(url).pathname : "/";
+  } catch {
+    path = "/";
+  }
+  const key = freshChatKey(site, path);
+  const dismissed = freshDismissed((await readBag(FRESH_KEY))[key], Date.now());
+  const paused = (await readBag(PAUSE_KEY))[key] === 1;
+  let freshContext = false;
+  if (settings.credential && settings.thread && settings.offerFreshChat) {
+    const preview = await loadInsertPreview(api(settings), settings, new Date());
+    freshContext = preview.state === "preview";
+  }
   return {
     enabled: Boolean(settings.credential && settings.sites[site] && settings.thread),
     room: settings.thread,
     agent: settings.agent,
-    autoSave: settings.autoSave,
+    autoSave: false,
+    saveEveryTurn: settings.saveEveryTurn,
+    saveEveryTurnSince: settings.saveEveryTurnSince,
+    savePaused: paused,
+    offerFreshChat: settings.offerFreshChat,
+    freshDismissed: dismissed,
+    freshContext,
+    reachable: online,
     cap: settings.cap,
     selectors: applySelectorOverrides(BASE_SELECTORS[site], overrides[site]),
     posts: [
@@ -432,7 +559,7 @@ async function saveConnection(url: string, token: string, room: string): Promise
   if (!credential) return { state: "rejected" };
   const result = await probeServer({ url, token: credential, room });
   if (result.state !== "connected") return result;
-  settings.serverUrl = url.replace(/\/+$/, "");
+  settings.serverUrl = serverBase(url);
   if (token) settings.credential = token;
   settings.agent = result.agent;
   settings.layerId = result.layerId;

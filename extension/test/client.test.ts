@@ -99,7 +99,7 @@ describe("ctxlayer client", () => {
     const preview = await loadInsertPreview(previewApi, settings, new Date("2026-12-10T17:04:00Z"));
     expect(commit).not.toHaveBeenCalled();
     expect(preview.draft?.text).toContain("Summary: Sum");
-    expect(preview.draft?.text).toContain("[ada 11:52] Hi");
+    expect(preview.draft?.text).toContain("[· ada 11:52] Hi");
     expect(preview.draft?.text).toContain("[End room context]");
     expect(preview.draft?.text.startsWith("[Room context")).toBe(true);
   });

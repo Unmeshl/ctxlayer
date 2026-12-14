@@ -53,13 +53,6 @@ export function authorField(value: string): string {
   return normalized.replace(/[\[\]]/g, "").trim() || "unknown";
 }
 
-const ZERO_WIDTH = /[\u200B\u200C\u200D\uFEFF\u2060]/g;
-
-/** Marker check ignores case, NBSP, and zero-width characters. */
-function headerForgesMarker(header: string): boolean {
-  const flat = header.replace(ZERO_WIDTH, "").replace(/\s+/g, " ").trim().toLowerCase();
-  return flat.startsWith("[end room context]") || flat.startsWith("[room context");
-}
 
 export function formatClock(date: Date): string {
   return date.toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" });
@@ -117,10 +110,8 @@ function messageLines(messages: { author: string; when: string; body: string }[]
     .map((m) => {
       const author = authorField(m.author);
       const when = oneLine(m.when);
-      let label = when ? `${author} ${when}` : author;
-      const body = indentBodyLines(m.body);
-      if (headerForgesMarker(`[${label}]`)) label = `· ${label}`;
-      return `[${label}] ${body}`;
+      const label = when ? `· ${author} ${when}` : `· ${author}`;
+      return `[${label}] ${indentBodyLines(m.body)}`;
     });
 }
 

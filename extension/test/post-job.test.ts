@@ -312,11 +312,13 @@ describe("queued post job", () => {
   it("treats scheme, host, and the default port as the same server", async () => {
     expect(serverBase("HTTP://Example.COM:80/")).toBe("http://example.com");
     expect(serverBase("https://Example.COM:443/ctx/")).toBe("https://example.com/ctx");
+    expect(serverBase("http://127.0.0.1:8793/?token=1#room")).toBe("http://127.0.0.1:8793");
+    expect(serverBase("http://127.0.0.1:8793/ctx?x=1#y")).toBe("http://127.0.0.1:8793/ctx");
     const posts = new PostStore("pin-url");
     const now = Date.now();
     await posts.put(job({
       key: "cased", externalId: "cased", extId: "cased", messageKey: "m-cased", raw: "cased raw", summary: "cased",
-      serverUrl: "HTTP://127.0.0.1:8793/", agent: "forge", enqueuedAt: now, holdReason: "",
+      serverUrl: "HTTP://127.0.0.1:8793/?token=1#room", agent: "forge", enqueuedAt: now, holdReason: "",
     }));
     const saved: string[] = [];
     await flushPostJobs(conn("http://127.0.0.1:8793", "forge"), flushDeps(posts, saved));
