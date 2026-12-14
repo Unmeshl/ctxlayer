@@ -7,7 +7,7 @@ import { beginMessagePass, endMessagePass, holdMessages, messageRef, readMessage
 import { MOUNT_DEBOUNCE_MS, POST_STABLE_MS, clearPostingPill, nextPillTrack, postPillReady, previewWentStale, reconcileFlushedPosts, type PillTrack } from "../domain/post-ready";
 import type { InsertDraft } from "../domain/format";
 import { FRESH_BOX_WAIT_MS, FRESH_COPY, FRESH_DRAFT_HINT, FRESH_HINT, FRESH_NOT_OPENED_PILL, FRESH_OFFERS_OFF, FRESH_OPENED, FRESH_OPENING, FRESH_WONT_OFFER, freshCounter, freshEmpty, freshLoading, freshOfferLine, freshTitle, freshUnreachable, showFreshPill } from "../domain/fresh-chat";
-import { applyOpenResult, fillBlockedDialog, placeFreshSeed } from "./fresh-seed";
+import { applyFreshNotNow, applyOpenResult, dismissFreshForNow, fillBlockedDialog, freshDismissedForNow, freshPillHidden, placeFreshSeed } from "./fresh-seed";
 import { fillSavePopover, paintSavePill } from "./save-pill";
 import { SAVE_COPY, saveIndicator, turnShouldSave, type SaveFail } from "../domain/save-turn";
 import { POST_COPY, alreadyPostedBody, batchPostedToast, conflictBody, postedToast, roomRejected, tooLateToCancel, waitingBody, waitingToast } from "../domain/post-copy";
@@ -282,13 +282,12 @@ function syncOfferPills(root: ShadowRoot, site: SiteId, status: PageStatus, mess
     contextReady: status.freshContext,
   });
   if (fresh) {
-    if (fresh.dataset.blocked === "1") {
-      fresh.hidden = false;
-      fresh.textContent = FRESH_NOT_OPENED_PILL;
-    } else {
-      fresh.hidden = !showFresh;
-      fresh.textContent = FRESH_COPY.pill;
-    }
+    fresh.hidden = freshPillHidden({
+      forNow: freshDismissedForNow(site, location.pathname),
+      blocked: fresh.dataset.blocked === "1",
+      offered: showFresh,
+    });
+    if (!fresh.hidden) fresh.textContent = fresh.dataset.blocked === "1" ? FRESH_NOT_OPENED_PILL : FRESH_COPY.pill;
   }
   const view = currentSave(status);
   if (save) paintSavePill(save, view);
@@ -339,6 +338,7 @@ function maybeSaveTurn(site: SiteId, status: PageStatus, message: ChatMessage, m
 
 async function openFresh(root: ShadowRoot, site: SiteId, status: PageStatus, selectors: SiteSelectors): Promise<void> {
   const pop = popover(root, freshTitle(status.room || "the room"), "above");
+  const notNow = armFreshNotNow(pop, root, site);
   pop.body.append(hint(freshLoading(status.room || "the room")));
   const result = (await chrome.runtime.sendMessage({ type: "preview-fresh" })) as { text?: string; trimmed?: boolean; state?: string; used?: number };
   pop.body.replaceChildren();
@@ -363,6 +363,7 @@ async function openFresh(root: ShadowRoot, site: SiteId, status: PageStatus, sel
   const links = document.createElement("div");
   links.className = "dismiss";
   const ask = linkButton(FRESH_COPY.dontAsk, () => {
+    notNow.skip();
     pop.close();
     const pill = root.querySelector<HTMLButtonElement>("#fresh-chat");
     if (pill) pill.hidden = true;
@@ -379,6 +380,7 @@ async function openFresh(root: ShadowRoot, site: SiteId, status: PageStatus, sel
     });
   });
   const off = linkButton(FRESH_COPY.turnOff, () => {
+    notNow.skip();
     pop.close();
     const pill = root.querySelector<HTMLButtonElement>("#fresh-chat");
     if (pill) pill.hidden = true;
@@ -400,6 +402,7 @@ async function openFresh(root: ShadowRoot, site: SiteId, status: PageStatus, sel
   pop.footer.append(
     smallButton(FRESH_COPY.notNow, false, () => pop.close()),
     smallButton(FRESH_COPY.open, true, () => {
+      notNow.skip();
       pop.close();
       void openFreshTab(root, site, status.room, result?.text ?? "");
     }),
@@ -440,14 +443,36 @@ async function openFreshTab(root: ShadowRoot, site: SiteId, room: string, text: 
 function openFreshBlocked(root: ShadowRoot, site: SiteId, status: PageStatus, selectors: SiteSelectors): void {
   const pill = root.querySelector<HTMLButtonElement>("#fresh-chat");
   const pop = popover(root, "Fresh chat", "above");
+  const notNow = armFreshNotNow(pop, root, site);
   const holder = document.createElement("div");
   if (pill) {
     fillBlockedDialog(holder, pill, () => {
+      notNow.skip();
       pop.close();
       void openFresh(root, site, status, selectors);
     }, () => pop.close());
   }
   pop.body.append(holder);
+}
+
+function armFreshNotNow(
+  pop: { close: () => void; onClose: (fn: () => void) => void },
+  root: ShadowRoot,
+  site: SiteId,
+): { skip: () => void } {
+  let skip = false;
+  const onKey = (event: Event) => {
+    if ((event as KeyboardEvent).key === "Escape") pop.close();
+  };
+  root.addEventListener("keydown", onKey);
+  pop.onClose(() => {
+    root.removeEventListener("keydown", onKey);
+    if (skip) return;
+    const pill = root.querySelector<HTMLButtonElement>("#fresh-chat");
+    if (pill) applyFreshNotNow(pill, site, location.pathname);
+    else dismissFreshForNow(site, location.pathname);
+  });
+  return { skip: () => { skip = true; } };
 }
 
 function openSave(root: ShadowRoot, site: SiteId, status: PageStatus): void {
@@ -476,6 +501,7 @@ async function claimSeed(site: SiteId, selectors: SiteSelectors): Promise<void> 
   const root = composerToast();
   await placeFreshSeed({
     text,
+    room: seed.room,
     waitMs: FRESH_BOX_WAIT_MS,
     now: () => Date.now(),
     sleep: (ms) => new Promise((resolve) => window.setTimeout(resolve, ms)),
@@ -484,6 +510,8 @@ async function claimSeed(site: SiteId, selectors: SiteSelectors): Promise<void> 
       return composer ? findComposerBox(composer, selectors) : null;
     },
     copy: (value) => void navigator.clipboard.writeText(value),
+    onWait: (line) => toast(root, line, { icon: "none" }),
+    onDone: () => root.querySelector(".toast")?.remove(),
     notify: (notice) => {
       if (notice.action === FRESH_COPY.undo) toast(root, notice.text, { icon: "none", undo: notice.run });
       else if (notice.action) toast(root, notice.text, { icon: "none", action: { label: notice.action, onClick: notice.run } });

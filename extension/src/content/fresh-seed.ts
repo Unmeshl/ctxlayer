@@ -4,6 +4,7 @@ import {
   FRESH_UNDO_EDITED,
   FRESH_WONT_OFFER,
   FRESH_OFFERS_OFF,
+  freshAdding,
   freshBlockedView,
   freshChatKey,
   freshDismissed,
@@ -19,19 +20,27 @@ export interface FreshNotice {
 /** Wait for the new chat's prompt box, then insert, copy, or leave it alone. */
 export async function placeFreshSeed(input: {
   text: string;
+  room?: string;
   waitMs: number;
   now: () => number;
   sleep: (ms: number) => Promise<void>;
   findBox: () => HTMLElement | null;
   copy: (text: string) => void;
   notify: (notice: FreshNotice) => void;
+  onWait?: (text: string) => void;
+  onDone?: () => void;
 }): Promise<void> {
   const deadline = input.now() + input.waitMs;
+  input.onWait?.(freshAdding((input.room || "").trim() || "the room"));
   let box: HTMLElement | null = null;
-  while (input.now() <= deadline) {
-    box = input.findBox();
-    if (box) break;
-    await input.sleep(200);
+  try {
+    while (input.now() <= deadline) {
+      box = input.findBox();
+      if (box) break;
+      await input.sleep(200);
+    }
+  } finally {
+    input.onDone?.();
   }
   if (!box) {
     const missing = freshSeedToast("missing");
@@ -118,6 +127,33 @@ export function turnOffAllChats(prefs: OfferPrefs): OfferPrefs {
 
 export function undoTurnOff(prefs: OfferPrefs): OfferPrefs {
   return { offerOn: true, dismissedUntil: { ...prefs.dismissedUntil } };
+}
+
+/** This chat only, until the content script is created again (a tab reload). Not stored. */
+const hiddenUntilReload = new Set<string>();
+
+export function dismissFreshForNow(site: string, path: string): void {
+  hiddenUntilReload.add(freshChatKey(site, path));
+}
+
+export function freshDismissedForNow(site: string, path: string): boolean {
+  return hiddenUntilReload.has(freshChatKey(site, path));
+}
+
+export function resetFreshDismissedForNow(): void {
+  hiddenUntilReload.clear();
+}
+
+export function applyFreshNotNow(pill: HTMLButtonElement, site: string, path: string): void {
+  dismissFreshForNow(site, path);
+  pill.hidden = true;
+}
+
+/** Not now hides this chat even when the offer would still show. A reload clears that. */
+export function freshPillHidden(input: { forNow: boolean; blocked: boolean; offered: boolean }): boolean {
+  if (input.forNow) return true;
+  if (input.blocked) return false;
+  return !input.offered;
 }
 
 export function freshStillOffered(prefs: OfferPrefs, site: string, path: string, now: number): boolean {

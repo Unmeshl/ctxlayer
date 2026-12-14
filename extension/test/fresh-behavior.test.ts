@@ -2,13 +2,14 @@
  * @vitest-environment jsdom
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { FRESH_COPY, FRESH_DISMISS_MS, FRESH_HAS_TEXT, FRESH_NO_BOX, FRESH_NOT_OPENED, FRESH_UNDO_EDITED, reflectFreshOffer } from "../src/domain/fresh-chat";
+import { FRESH_ADDED, FRESH_COPY, FRESH_DISMISS_MS, FRESH_HAS_TEXT, FRESH_NO_BOX, FRESH_NOT_OPENED, FRESH_UNDO_EDITED, freshAdding, reflectFreshOffer } from "../src/domain/fresh-chat";
 import { saveIndicator, type SaveFail } from "../src/domain/save-turn";
-import { applyOpenResult, DISMISS_TOAST, dontAskThisChat, fillBlockedDialog, freshStillOffered, GLOBAL_OFF_TOAST, placeFreshSeed, turnOffAllChats, undoDontAsk, undoTurnOff, type OfferPrefs } from "../src/content/fresh-seed";
+import { applyFreshNotNow, applyOpenResult, DISMISS_TOAST, dismissFreshForNow, dontAskThisChat, fillBlockedDialog, freshDismissedForNow, freshPillHidden, freshStillOffered, GLOBAL_OFF_TOAST, placeFreshSeed, resetFreshDismissedForNow, turnOffAllChats, undoDontAsk, undoTurnOff, type OfferPrefs } from "../src/content/fresh-seed";
 import { fillSavePopover, paintSavePill } from "../src/content/save-pill";
 
 afterEach(() => {
   vi.useRealTimers();
+  resetFreshDismissedForNow();
   document.body.replaceChildren();
 });
 
@@ -118,6 +119,96 @@ describe("fresh chat open and seed", () => {
     undo();
     expect(box.value).toBe("SEED TEXT and a sentence I added");
     expect(notices.at(-1)).toBe(FRESH_UNDO_EDITED);
+  });
+
+  it("shows Adding the room summary while the prompt box is missing, then clears it", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-14T12:00:00Z"));
+    const host = document.createElement("div");
+    document.body.append(host);
+    const show = (text: string) => {
+      host.querySelector(".toast")?.remove();
+      const node = document.createElement("div");
+      node.className = "toast";
+      node.textContent = text;
+      host.append(node);
+    };
+    let box: HTMLTextAreaElement | null = null;
+    const pending = placeFreshSeed({
+      text: "SEED TEXT",
+      room: "product-room",
+      waitMs: 10_000,
+      now: () => Date.now(),
+      sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+      findBox: () => box,
+      copy: () => undefined,
+      onWait: show,
+      onDone: () => host.querySelector(".toast")?.remove(),
+      notify: (notice) => show(notice.text),
+    });
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(host.textContent).toBe(freshAdding("product-room"));
+    box = document.createElement("textarea");
+    await vi.advanceTimersByTimeAsync(200);
+    await pending;
+    expect(host.textContent).toBe(FRESH_ADDED);
+    expect(host.textContent).not.toContain("Adding");
+  });
+
+  it("clears Adding the room summary when the prompt box never appears", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-14T12:00:00Z"));
+    const host = document.createElement("div");
+    const show = (text: string) => {
+      host.querySelector(".toast")?.remove();
+      const node = document.createElement("div");
+      node.className = "toast";
+      node.textContent = text;
+      host.append(node);
+    };
+    const pending = placeFreshSeed({
+      text: "SEED TEXT",
+      room: "product-room",
+      waitMs: 10_000,
+      now: () => Date.now(),
+      sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+      findBox: () => null,
+      copy: () => undefined,
+      onWait: show,
+      onDone: () => host.querySelector(".toast")?.remove(),
+      notify: (notice) => show(notice.text),
+    });
+    await vi.advanceTimersByTimeAsync(12_000);
+    await pending;
+    expect(host.textContent).toBe(FRESH_NO_BOX);
+    expect(host.textContent).not.toContain("Adding");
+  });
+});
+
+describe("Not now", () => {
+  it("hides this chat until reload and leaves the other chat", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-14T12:00:00Z"));
+    const here = document.createElement("button");
+    const other = document.createElement("button");
+    here.hidden = false;
+    other.hidden = false;
+    applyFreshNotNow(here, "claude", "/chat/a");
+    expect(here.hidden).toBe(true);
+    expect(document.body.querySelector(".toast")).toBeNull();
+    expect(freshDismissedForNow("claude", "/chat/a")).toBe(true);
+    expect(freshDismissedForNow("claude", "/chat/b")).toBe(false);
+    expect(freshPillHidden({ forNow: true, blocked: false, offered: true })).toBe(true);
+    expect(freshPillHidden({ forNow: false, blocked: false, offered: true })).toBe(false);
+    await vi.advanceTimersByTimeAsync(60 * 60 * 1000);
+    expect(freshDismissedForNow("claude", "/chat/a")).toBe(true);
+    expect(here.hidden).toBe(true);
+    resetFreshDismissedForNow();
+    expect(freshDismissedForNow("claude", "/chat/a")).toBe(false);
+    expect(freshPillHidden({ forNow: freshDismissedForNow("claude", "/chat/a"), blocked: false, offered: true })).toBe(false);
+    expect(other.hidden).toBe(false);
+    dismissFreshForNow("claude", "/chat/a");
+    expect(freshDismissedForNow("chatgpt", "/chat/a")).toBe(false);
   });
 });
 
