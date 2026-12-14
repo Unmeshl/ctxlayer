@@ -6,8 +6,8 @@ import { conversationIdFromUrl, isNewChatPath } from "../domain/external-id";
 import { beginMessagePass, endMessagePass, holdMessages, messageRef, readMessageRef, rekeyMessageRefs, rememberJob, resolveMessageKey, shiftConversationKey, type StoredMessage } from "../domain/message-ref";
 import { MOUNT_DEBOUNCE_MS, POST_STABLE_MS, clearPostingPill, nextPillTrack, postPillReady, previewWentStale, reconcileFlushedPosts, type PillTrack } from "../domain/post-ready";
 import type { InsertDraft } from "../domain/format";
-import { FRESH_COPY, FRESH_DRAFT_HINT, FRESH_HINT, freshAdding, freshCounter, freshEmpty, freshLoading, freshOfferLine, freshTitle, freshUnreachable, showFreshPill } from "../domain/fresh-chat";
-import { SAVE_COPY, savePillBody, savePillLabel, savePillState, turnShouldSave } from "../domain/save-turn";
+import { FRESH_BOX_WAIT_MS, FRESH_COPY, FRESH_DRAFT_HINT, FRESH_HINT, FRESH_OPENED, FRESH_OPENING, FRESH_UNDO_EDITED, freshBlockedView, freshCounter, freshEmpty, freshLoading, freshOfferLine, freshSeedToast, freshTitle, freshUnreachable, showFreshPill } from "../domain/fresh-chat";
+import { SAVE_COPY, saveIndicator, turnShouldSave, type SaveFail } from "../domain/save-turn";
 import { POST_COPY, alreadyPostedBody, batchPostedToast, conflictBody, postedToast, roomRejected, tooLateToCancel, waitingBody, waitingToast } from "../domain/post-copy";
 import { formatClock } from "../domain/format";
 import { POST_CAP } from "../shared/settings";
@@ -46,6 +46,7 @@ interface PageStatus {
 }
 
 const savedTurns = new Set<string>();
+let savingNow = false;
 const textSeen = new Map<string, PillTrack>();
 /** Message keys that still have a job or a posted record. The element pointer is used only while its key is here. */
 let liveMessageKeys = new Set<string>();
@@ -278,26 +279,49 @@ function syncOfferPills(root: ShadowRoot, site: SiteId, status: PageStatus, mess
     userTurns: stats.userTurns,
     contextReady: status.freshContext,
   });
-  if (fresh) fresh.hidden = !showFresh;
-  const state = savePillState({
+  if (fresh) {
+    if (fresh.dataset.blocked === "1") {
+      fresh.hidden = false;
+      fresh.textContent = freshBlockedView().pill;
+    } else {
+      fresh.hidden = !showFresh;
+      fresh.textContent = FRESH_COPY.pill;
+    }
+  }
+  const view = currentSave(status);
+  if (save) paintSavePill(save, view);
+  void site;
+}
+
+function currentSave(status: PageStatus) {
+  const posts = status.posts ?? [];
+  const expired = posts.some((post) => post.status === "expired");
+  const failed = posts.find((post) => post.status === "failed");
+  const posted = posts.filter((post) => post.status === "posted" && post.postedAt).sort((a, b) => (b.postedAt ?? 0) - (a.postedAt ?? 0))[0];
+  const fail: SaveFail = expired ? "expired" : failed?.failReason === "forbidden" || failed?.failReason === "conflict" ? failed.failReason : failed ? "rejected" : "";
+  return saveIndicator({
     on: status.saveEveryTurn,
     siteOn: status.enabled,
     hasRoom: Boolean(status.room),
     paused: status.savePaused,
-    failed: (status.posts ?? []).some((post) => post.status === "failed"),
-    waiting: (status.posts ?? []).some((post) => post.status === "waiting"),
-    saving: false,
-    saved: (status.posts ?? []).some((post) => post.status === "posted"),
+    saving: savingNow,
+    waiting: posts.filter((post) => post.status === "waiting").length,
+    savedWhen: posted?.postedAt ? formatClock(new Date(posted.postedAt)) : "",
+    fail,
+    room: status.room,
   });
-  if (save) {
-    save.hidden = state === "hidden";
-    const when = "";
-    const label = savePillLabel(state, status.room, when);
-    save.textContent = label;
-    save.setAttribute("aria-label", `${label} · save every turn`);
-    save.setAttribute("aria-live", "off");
-  }
-  void site;
+}
+
+function paintSavePill(save: HTMLButtonElement, view: ReturnType<typeof saveIndicator>): void {
+  save.hidden = view.state === "hidden";
+  save.textContent = view.label;
+  save.classList.remove("done", "warn", "danger", "busy");
+  if (view.state === "saved") save.classList.add("done");
+  if (view.state === "waiting") save.classList.add("warn");
+  if (view.state === "failed") save.classList.add("danger");
+  if (view.state === "paused" || view.state === "saving") save.classList.add("busy");
+  save.setAttribute("aria-label", view.label ? `${view.label} · save every turn` : "save every turn");
+  save.setAttribute("aria-live", "off");
 }
 
 function maybeSaveTurn(site: SiteId, status: PageStatus, message: ChatMessage, messageKey: string, ready: boolean): void {
@@ -306,6 +330,9 @@ function maybeSaveTurn(site: SiteId, status: PageStatus, message: ChatMessage, m
   if (!turnShouldSave({ on: status.saveEveryTurn, paused: status.savePaused, finishedAt, since: status.saveEveryTurnSince })) return;
   if (!ready || savedTurns.has(messageKey)) return;
   savedTurns.add(messageKey);
+  savingNow = true;
+  const savePill = document.querySelector<HTMLElement>("[data-ctxlayer-host='composer']")?.shadowRoot?.querySelector<HTMLButtonElement>("#save-turns");
+  if (savePill) paintSavePill(savePill, currentSave(status));
   const messages = readMessages(document, activeSelectors);
   const index = messages.findIndex((item) => item.block === message.block);
   const user = [...messages.slice(0, Math.max(0, index))].reverse().find((item) => item.role === "user");
@@ -347,46 +374,106 @@ async function openFresh(root: ShadowRoot, site: SiteId, status: PageStatus, sel
     smallButton(FRESH_COPY.notNow, false, () => pop.close()),
     smallButton(FRESH_COPY.open, true, () => {
       pop.close();
-      void chrome.runtime.sendMessage({ type: "open-fresh", site, text: result?.text ?? "", room: status.room });
+      void openFreshTab(root, site, status.room, result?.text ?? "");
+    }),
+  );
+}
+
+async function openFreshTab(root: ShadowRoot, site: SiteId, room: string, text: string): Promise<void> {
+  const pill = root.querySelector<HTMLButtonElement>("#fresh-chat");
+  if (pill) {
+    pill.disabled = true;
+    pill.textContent = FRESH_OPENING;
+  }
+  const opened = (await chrome.runtime.sendMessage({ type: "open-fresh", site, text, room })) as { ok?: boolean };
+  if (pill) pill.disabled = false;
+  if (!opened?.ok) {
+    if (pill) {
+      pill.dataset.blocked = "1";
+      pill.textContent = freshBlockedView().pill;
+    }
+    return;
+  }
+  toast(root, FRESH_OPENED, { icon: "none", action: { label: FRESH_COPY.dontOffer, onClick: () => undefined } });
+}
+
+function openFreshBlocked(root: ShadowRoot, site: SiteId, status: PageStatus, selectors: SiteSelectors): void {
+  const blocked = freshBlockedView();
+  const pop = popover(root, "Fresh chat", "above");
+  pop.body.append(banner("err", "alert", blocked.title, blocked.body));
+  pop.footer.append(
+    smallButton(blocked.buttons[0], false, () => pop.close()),
+    smallButton(blocked.buttons[1], true, () => {
+      const pill = root.querySelector<HTMLButtonElement>("#fresh-chat");
+      if (pill) delete pill.dataset.blocked;
+      pop.close();
+      void openFresh(root, site, status, selectors);
     }),
   );
 }
 
 function openSave(root: ShadowRoot, site: SiteId, status: PageStatus): void {
-  const state = savePillState({
-    on: status.saveEveryTurn,
-    siteOn: status.enabled,
-    hasRoom: Boolean(status.room),
-    paused: status.savePaused,
-    failed: false,
-    waiting: (status.posts ?? []).some((post) => post.status === "waiting"),
-    saving: false,
-    saved: (status.posts ?? []).some((post) => post.status === "posted"),
-  });
+  const view = currentSave(status);
   const pop = popover(root, SAVE_COPY.popTitle, "above");
-  pop.body.append(hint(savePillBody(state, status.room, "", (status.posts ?? []).filter((post) => post.status === "waiting").length)));
-  if (state === "paused") {
-    pop.footer.append(smallButton(SAVE_COPY.resume, true, () => {
-      pop.close();
-      void chrome.runtime.sendMessage({ type: "set-save-pause", site, path: location.pathname, paused: false });
-    }));
-    return;
-  }
-  pop.footer.append(smallButton(SAVE_COPY.pause, false, () => {
+  if (view.title) pop.body.append(banner(view.state === "waiting" ? "warn" : "err", view.state === "waiting" ? "status" : "alert", view.title, view.body));
+  else pop.body.append(hint(view.body));
+  const pause = () => {
     pop.close();
-    void chrome.runtime.sendMessage({ type: "set-save-pause", site, path: location.pathname, paused: true });
-  }));
+    void chrome.runtime.sendMessage({ type: "set-save-pause", site, path: location.pathname, paused: true }).then(() => refreshPill());
+  };
+  const resume = () => {
+    pop.close();
+    void chrome.runtime.sendMessage({ type: "set-save-pause", site, path: location.pathname, paused: false }).then(() => refreshPill());
+  };
+  for (const name of view.buttons) {
+    if (name === "pause") pop.footer.append(smallButton(SAVE_COPY.pause, false, pause));
+    if (name === "resume") pop.footer.append(smallButton(SAVE_COPY.resume, true, resume));
+    if (name === "cancel") pop.footer.append(smallButton(SAVE_COPY.cancelWaiting, false, () => pop.close()));
+    if (name === "try") pop.footer.append(smallButton(SAVE_COPY.tryAgain, true, () => pop.close()));
+    if (name === "close") pop.footer.append(smallButton(SAVE_COPY.close, false, () => pop.close()));
+  }
 }
 
 async function claimSeed(site: SiteId, selectors: SiteSelectors): Promise<void> {
   const seed = (await chrome.runtime.sendMessage({ type: "claim-seed", site })) as { text?: string; room?: string } | null;
-  if (!seed?.text) return;
-  const composer = findComposer(document, selectors);
-  const box = composer ? findComposerBox(composer, selectors) : null;
-  if (!box) return;
-  if ((box.textContent ?? "").trim()) return;
-  insertAtCaret(box, seed.text);
-  box.setAttribute("aria-label", freshAdding(seed.room || "the room"));
+  const text = seed?.text;
+  if (!text) return;
+  const deadline = Date.now() + FRESH_BOX_WAIT_MS;
+  let box: HTMLElement | null = null;
+  while (Date.now() <= deadline) {
+    const composer = findComposer(document, selectors);
+    box = composer ? findComposerBox(composer, selectors) : null;
+    if (box) break;
+    await new Promise((resolve) => window.setTimeout(resolve, 200));
+  }
+  const root = composerToast();
+  if (!box) {
+    const missing = freshSeedToast("missing");
+    toast(root, missing.text, { icon: "none", action: { label: missing.action, onClick: () => void navigator.clipboard.writeText(text) } });
+    return;
+  }
+  if ((box.textContent ?? "").trim()) {
+    const occupied = freshSeedToast("occupied");
+    toast(root, occupied.text, { icon: "none", action: { label: occupied.action, onClick: () => void navigator.clipboard.writeText(text) } });
+    return;
+  }
+  insertAtCaret(box, text);
+  box.focus();
+  const added = freshSeedToast("added");
+  toast(root, added.text, {
+    icon: "none",
+    undo: () => {
+      if (undoInsert(box, text) === "edited") toast(root, FRESH_UNDO_EDITED, { icon: "none" });
+    },
+  });
+}
+
+function composerToast(): ShadowRoot {
+  const host = document.querySelector<HTMLElement>("[data-ctxlayer-host='composer']");
+  if (host?.shadowRoot) return host.shadowRoot;
+  const made = makeHost("composer");
+  document.body.append(made);
+  return made.shadowRoot!;
 }
 
 function mountComposer(site: SiteId, selectors: SiteSelectors, hosts: Map<string, HTMLElement>, status: PageStatus, messages: ChatMessage[]): void {
@@ -408,7 +495,13 @@ function mountComposer(site: SiteId, selectors: SiteSelectors, hosts: Map<string
     pill.addEventListener("click", () => void openInsert(host!.shadowRoot!, selectors));
     const fresh = button(row, "rc-pill", ["↗ Fresh chat"], FRESH_COPY.pill);
     fresh.id = "fresh-chat";
-    fresh.addEventListener("click", () => void openFresh(host!.shadowRoot!, site, status, selectors));
+    fresh.addEventListener("click", () => {
+      if (fresh.dataset.blocked === "1") {
+        openFreshBlocked(host!.shadowRoot!, site, status, selectors);
+        return;
+      }
+      void openFresh(host!.shadowRoot!, site, status, selectors);
+    });
     const save = button(row, "rc-pill", ["↑"], "Save every turn");
     save.id = "save-turns";
     save.addEventListener("click", () => openSave(host!.shadowRoot!, site, status));

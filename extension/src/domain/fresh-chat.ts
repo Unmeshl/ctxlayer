@@ -71,6 +71,28 @@ export const FRESH_WONT_OFFER = "Won’t offer a fresh chat in this chat again."
 export const FRESH_OFFERS_OFF = "Fresh chat offers are off. Turn them back on in Settings.";
 export const FRESH_NO_BOX = "Couldn’t add the summary. The prompt box wasn’t found.";
 export const FRESH_HAS_TEXT = "This chat’s prompt box already has text, so the summary wasn’t added.";
+export const FRESH_UNDO_EDITED = "Can’t undo, you’ve edited it.";
+/** How long the new chat waits for a prompt box before the timeout toast. */
+export const FRESH_BOX_WAIT_MS = 10_000;
+
+export type FreshSeedKind = "added" | "missing" | "occupied";
+
+/** Toast on the new chat. Copy is the spec sentence; the button is Undo or Copy summary. */
+export function freshSeedToast(kind: FreshSeedKind): { text: string; action: "Undo" | "Copy summary" } {
+  if (kind === "added") return { text: FRESH_ADDED, action: "Undo" };
+  if (kind === "missing") return { text: FRESH_NO_BOX, action: "Copy summary" };
+  return { text: FRESH_HAS_TEXT, action: "Copy summary" };
+}
+
+/** Old chat when the new tab did not open. */
+export function freshBlockedView(): { pill: string; title: string; body: string; buttons: ["Not now", "Try again"] } {
+  return {
+    pill: FRESH_NOT_OPENED_PILL,
+    title: "The new chat didn’t open",
+    body: "Your chat is untouched.",
+    buttons: ["Not now", "Try again"],
+  };
+}
 
 export function freshOfferDue(chars: number, userTurns: number): boolean {
   return chars >= FRESH_CHAR_THRESHOLD || userTurns >= FRESH_TURN_THRESHOLD;

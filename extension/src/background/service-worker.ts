@@ -295,11 +295,16 @@ async function previewFresh(): Promise<Record<string, unknown>> {
 
 async function openFresh(site: SiteId, room: string, text: string): Promise<{ ok: boolean }> {
   const seed: PendingSeed = { id: crypto.randomUUID(), site, room, text, created: Date.now() };
-  await chrome.storage.session.set({ [SEED_KEY]: seed });
-  const tab = await chrome.tabs.create({ url: newChatUrl(site), active: true });
-  seed.tabId = tab.id;
-  await chrome.storage.session.set({ [SEED_KEY]: seed });
-  return { ok: true };
+  try {
+    await chrome.storage.session.set({ [SEED_KEY]: seed });
+    const tab = await chrome.tabs.create({ url: newChatUrl(site), active: true });
+    if (tab.id == null) return { ok: false };
+    seed.tabId = tab.id;
+    await chrome.storage.session.set({ [SEED_KEY]: seed });
+    return { ok: true };
+  } catch {
+    return { ok: false };
+  }
 }
 
 async function claimSeed(site: SiteId, tabId: number | undefined): Promise<PendingSeed | null> {

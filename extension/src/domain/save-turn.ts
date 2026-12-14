@@ -1,3 +1,5 @@
+import { conflictBody, POST_COPY, roomRejected } from "./post-copy";
+
 export const SAVE_COPY = {
   setting: "Save every turn",
   confirmTitle: "Save every turn without a preview?",
@@ -67,6 +69,65 @@ export function savePillBody(state: SavePill, room: string, when = "", waiting =
 }
 
 export const SAVE_EXPIRED = "This waited more than 24 hours, so it wasn’t saved.";
+
+export type SaveFail = "" | "rejected" | "forbidden" | "conflict" | "expired";
+
+export function saveFailText(reason: Exclude<SaveFail, "">, room: string): string {
+  if (reason === "rejected") return POST_COPY.tokenRejected;
+  if (reason === "forbidden") return roomRejected(room);
+  if (reason === "conflict") return conflictBody(room);
+  return SAVE_EXPIRED;
+}
+
+export interface SaveIndicator {
+  state: SavePill;
+  label: string;
+  title: string;
+  body: string;
+  buttons: Array<"pause" | "resume" | "cancel" | "try" | "close">;
+}
+
+/** One view for the save pill and the popover it opens. Paused wins over every other state. */
+export function saveIndicator(input: {
+  on: boolean;
+  siteOn: boolean;
+  hasRoom: boolean;
+  paused: boolean;
+  saving: boolean;
+  waiting: number;
+  savedWhen: string;
+  fail: SaveFail;
+  room: string;
+}): SaveIndicator {
+  const room = input.room;
+  const hidden: SaveIndicator = { state: "hidden", label: "", title: "", body: "", buttons: [] };
+  if (!input.on || !input.siteOn || !input.hasRoom) return hidden;
+  if (input.paused) {
+    return { state: "paused", label: savePillLabel("paused", room), title: "", body: savePillBody("paused", room), buttons: ["resume"] };
+  }
+  if (input.fail === "expired") {
+    return { state: "failed", label: savePillLabel("failed", room), title: "Not saved", body: SAVE_EXPIRED, buttons: ["close"] };
+  }
+  if (input.fail) {
+    return { state: "failed", label: savePillLabel("failed", room), title: "Not saved", body: saveFailText(input.fail, room), buttons: ["pause", "try"] };
+  }
+  if (input.waiting > 0) {
+    return {
+      state: "waiting",
+      label: savePillLabel("waiting", room),
+      title: "Not saved yet",
+      body: `Can’t reach ctxlayer. ${input.waiting} will save to ${room} when the connection is back.`,
+      buttons: ["cancel", "pause"],
+    };
+  }
+  if (input.saving) {
+    return { state: "saving", label: savePillLabel("saving", room), title: "", body: savePillBody("idle", room), buttons: ["pause"] };
+  }
+  if (input.savedWhen) {
+    return { state: "saved", label: savePillLabel("saved", room, input.savedWhen), title: "", body: savePillBody("saved", room, input.savedWhen), buttons: ["pause"] };
+  }
+  return { state: "idle", label: savePillLabel("idle", room), title: "", body: savePillBody("idle", room), buttons: ["pause"] };
+}
 export const SAVE_FOOTER_ON = (room: string) => `Every finished turn is saved to ${room}.`;
 export const SAVE_FOOTER_OFF = "Nothing is posted unless you choose.";
 export const SAVE_POPUP_ON = (room: string) => `↑ Saving every turn to ${room}`;
