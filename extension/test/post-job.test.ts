@@ -6,7 +6,7 @@ import { MAX_AGE_MS } from "../src/raw/queue";
 import { POST_COPY, waitingPopupLine, waitingToast } from "../src/domain/post-copy";
 import { flushPostJobs, sendApprovedPost } from "../src/background/actions";
 import { postSurface, stepPost, type PostJob } from "../src/posts/job";
-import { messageSurface, PostStore } from "../src/posts/store";
+import { messageSurface, PostStore, serverBase } from "../src/posts/store";
 import { DEFAULT_SETTINGS } from "../src/shared/settings";
 import { renderPopup } from "../src/ui/popup-view";
 
@@ -269,6 +269,58 @@ describe("queued post job", () => {
     expect((await posts.get("forge-job"))?.status).toBe("waiting");
     await flushPostJobs(conn(url, "forge"), deps);
     expect(saved).toEqual(["pixel raw", "forge raw"]);
+    expect(await posts.waiting()).toEqual([]);
+  });
+
+  it("sends a job queued with an unknown agent once that server reports one", async () => {
+    const posts = new PostStore("pin-empty-agent");
+    const url = "http://127.0.0.1:8793";
+    const pointer = {
+      v: 1 as const, store_id: "s", device_id: "d", thread: "room-1", msg_id_from: 1, msg_id_to: 1, sha256: "ab", scope: "personal" as const, layer_id: "user:forge",
+    };
+    let ingests = 0;
+    const api = { ingestSummary: async () => { ingests += 1; return { id: 1, duplicate: false }; } };
+    const started = Date.now();
+    let up = false;
+    const raw = {
+      saveNow: async () => {
+        if (!up) throw new HttpError(0);
+        return { localId: 1, created: true, queued: false, duplicate: false, layerId: "user:forge", scope: "personal" as const };
+      },
+      makePointer: async () => pointer,
+    };
+    const queued = await sendApprovedPost(
+      conn(url, ""),
+      { raw: "one msg", approved: "one summary", role: "user", extId: "q", externalId: "m-one", messageKey: "m-one" },
+      { posts, api, raw, now: started },
+    );
+    expect(queued.kind).toBe("queued");
+    expect(ingests).toBe(0);
+    const stored = (await posts.waiting())[0];
+    expect(stored?.serverUrl).toBe(url);
+    expect(stored?.agent).toBeUndefined();
+    up = true;
+    await flushPostJobs(conn("http://10.0.0.2:8793", "pixel"), { posts, api, raw, now: started + 60_000 });
+    expect(ingests).toBe(0);
+    expect((await posts.get(stored?.key ?? ""))?.agent).toBeUndefined();
+    const sent = await flushPostJobs(conn(url, "forge"), { posts, api, raw, now: started + 60_000 });
+    expect(ingests).toBe(1);
+    expect(sent.sent).toHaveLength(1);
+    expect(await posts.waiting()).toEqual([]);
+  });
+
+  it("treats scheme, host, and the default port as the same server", async () => {
+    expect(serverBase("HTTP://Example.COM:80/")).toBe("http://example.com");
+    expect(serverBase("https://Example.COM:443/ctx/")).toBe("https://example.com/ctx");
+    const posts = new PostStore("pin-url");
+    const now = Date.now();
+    await posts.put(job({
+      key: "cased", externalId: "cased", extId: "cased", messageKey: "m-cased", raw: "cased raw", summary: "cased",
+      serverUrl: "HTTP://127.0.0.1:8793/", agent: "forge", enqueuedAt: now, holdReason: "",
+    }));
+    const saved: string[] = [];
+    await flushPostJobs(conn("http://127.0.0.1:8793", "forge"), flushDeps(posts, saved));
+    expect(saved).toEqual(["cased raw"]);
     expect(await posts.waiting()).toEqual([]);
   });
 

@@ -29,25 +29,50 @@ export function queueStorageKey(name = "ctxlayer"): string {
   return `${name}.queue`;
 }
 
+/** Scheme and host lowercased, default port and a trailing slash removed. */
 export function serverBase(url: string): string {
-  return url.trim().replace(/\/+$/, "");
+  const trimmed = url.trim();
+  if (!trimmed) return "";
+  try {
+    const parsed = new URL(trimmed);
+    const path = parsed.pathname.replace(/\/+$/, "");
+    return `${parsed.origin}${path === "/" ? "" : path}${parsed.search}`;
+  } catch {
+    return trimmed.replace(/\/+$/, "");
+  }
 }
 
-/** Jobs saved before the connection was stored take the connection that first loads them. */
+/** A blank agent is unknown. Only a non-empty name is an identity. */
+export function knownAgent(agent: string | null | undefined): agent is string {
+  return typeof agent === "string" && agent.trim() !== "";
+}
+
+/**
+ * A waiting job with no server takes the server that first loads it.
+ * A job with no agent takes the first known agent on that same server.
+ * An empty agent is not an identity and is not written.
+ */
 export function adoptQueuedConnection(state: QueueState, current: { serverUrl: string; agent: string }): void {
   const serverUrl = serverBase(current.serverUrl);
-  const agent = current.agent;
+  const agent = current.agent.trim();
   for (const job of state.jobs) {
     if (job.status !== "waiting") continue;
-    if (typeof job.serverUrl === "string" && typeof job.agent === "string") continue;
-    job.serverUrl = serverUrl;
-    job.agent = agent;
-    job.holdReason = "";
+    const hasServer = typeof job.serverUrl === "string" && job.serverUrl.trim() !== "";
+    const hasAgent = knownAgent(job.agent);
+    if (hasServer && hasAgent) continue;
+    if (hasServer && serverBase(job.serverUrl ?? "") !== serverUrl) continue;
+    if (!hasServer && serverUrl) job.serverUrl = serverUrl;
+    if (!hasAgent && knownAgent(agent)) {
+      job.agent = agent;
+      job.holdReason = "";
+    }
   }
 }
 
 export function sameJobConnection(job: Pick<PostJob, "serverUrl" | "agent">, current: { serverUrl: string; agent: string }): boolean {
-  return serverBase(job.serverUrl ?? "") === serverBase(current.serverUrl) && (job.agent ?? "") === current.agent;
+  if (serverBase(job.serverUrl ?? "") !== serverBase(current.serverUrl)) return false;
+  if (!knownAgent(job.agent)) return true;
+  return job.agent === current.agent.trim();
 }
 
 /**

@@ -33,18 +33,32 @@ export function oneLine(value: string): string {
 }
 
 /**
- * Author header. One line, at most 64 characters, blank becomes "unknown".
+ * Author header. One line, at most 64 code points, blank becomes "unknown".
  * Brackets are removed after that, so the name cannot close the header early.
  * A name that is only brackets is blank, and becomes "unknown".
  */
+function takeCodePoints(value: string, max: number): string {
+  let out = "";
+  let count = 0;
+  for (const char of value) {
+    if (count === max) break;
+    out += char;
+    count += 1;
+  }
+  return out;
+}
+
 export function authorField(value: string): string {
-  const normalized = oneLine(value).slice(0, 64).trim() || "unknown";
+  const normalized = takeCodePoints(oneLine(value), 64).trim() || "unknown";
   return normalized.replace(/[\[\]]/g, "").trim() || "unknown";
 }
 
-/** True when a header line would be read as the room block's own marker. */
+const ZERO_WIDTH = /[\u200B\u200C\u200D\uFEFF\u2060]/g;
+
+/** Marker check ignores case, NBSP, and zero-width characters. */
 function headerForgesMarker(header: string): boolean {
-  return header.startsWith("[End room context]") || header.startsWith("[Room context");
+  const flat = header.replace(ZERO_WIDTH, "").replace(/\s+/g, " ").trim().toLowerCase();
+  return flat.startsWith("[end room context]") || flat.startsWith("[room context");
 }
 
 export function formatClock(date: Date): string {

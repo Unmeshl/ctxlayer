@@ -1,7 +1,7 @@
 import { CtxApi } from "../api/client";
 import { formatClock, formatInsert, type InsertDraft } from "../domain/format";
 import { stepPost, POST_BACKOFF_MS, type FailReason, type PostJob } from "../posts/job";
-import { adoptQueuedConnection, dropJob, enqueue, finish, liveJob, messageKeyOf, recordOf, sameJobConnection, withQueue, type PostStore, type QueueState } from "../posts/store";
+import { adoptQueuedConnection, dropJob, enqueue, finish, knownAgent, liveJob, messageKeyOf, recordOf, sameJobConnection, serverBase, withQueue, type PostStore, type QueueState } from "../posts/store";
 import type { RawStore, SaveInput } from "../raw/client";
 import { POST_CAP } from "../shared/settings";
 import type { Settings } from "../shared/types";
@@ -107,8 +107,8 @@ export async function sendApprovedPost(
       sentAt: null,
       nextAttemptAt: null,
       pageId: input.pageId,
-      serverUrl: settings.serverUrl.trim().replace(/\/+$/, ""),
-      agent: settings.agent,
+      serverUrl: serverBase(settings.serverUrl),
+      ...(knownAgent(settings.agent) ? { agent: settings.agent.trim() } : {}),
       holdReason: "",
     };
     dropExpiredSiblings(state, job);
